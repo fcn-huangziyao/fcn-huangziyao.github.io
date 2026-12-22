@@ -355,7 +355,7 @@ main{position:relative;z-index:2}
 
 /* 水印层 */
 .watermark{
-  position:absolute;inset:0;z-index:0;overflow:hidden;
+  position:absolute;inset:0;z-index:2;overflow:hidden;
   pointer-events:none;user-select:none;
   display:flex;flex-wrap:wrap;
   align-content:flex-start;
@@ -364,10 +364,11 @@ main{position:relative;z-index:2}
   mask-image:linear-gradient(to bottom,transparent,#000 6%,#000 94%,transparent);
 }
 .watermark b{
-  flex:0 0 150px;height:104px;
+  flex:0 0 132px;height:96px;
   display:grid;place-items:center;
-  font-family:var(--sans);font-weight:700;font-size:22px;letter-spacing:.08em;
-  color:rgba(255,255,255,.045);
+  font-family:var(--sans);font-weight:700;font-size:26px;letter-spacing:.12em;
+  color:rgba(255,255,255,.07);
+  text-shadow:0 0 18px rgba(255,255,255,.04);
   transform:rotate(-24deg);
   white-space:nowrap;
 }
@@ -883,7 +884,7 @@ function buildWatermark() {
   if (!layer || !wrap) return;
   const w = wrap.clientWidth;
   const h = wrap.scrollHeight;
-  const cellW = 150, cellH = 104;
+  const cellW = 132, cellH = 96;
   const cols = Math.max(3, Math.ceil(w / cellW));
   const rows = Math.max(4, Math.ceil(h / cellH) + 1);
   const total = cols * rows;
