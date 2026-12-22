@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""把 articles/ 下的 Markdown 内联进 index.html，供离线打开或单文件预览使用。
+"""把 articles/ 下的 Markdown 内联进 index.html 的 INLINE 区。
 
-GitHub Pages 上页面会直接 fetch articles/*.md，内联数据只是兜底；
-所以新增文章后不跑这个脚本也不影响线上，只有想单文件预览时才需要。
+页面渲染时优先用这份内联数据（离线、单文件、发布预览都靠它），
+900ms 后才尝试 fetch 网络上的 md 做刷新。所以新增或修改文章、
+改完 manifest.json 之后都要跑一次，否则预览里看不到变化。
+
+清单数组顺序即同日期文章的显示顺序。
 
 用法：python3 tools/build-inline.py
 """

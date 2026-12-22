@@ -1,50 +1,52 @@
-# fcn-huangziyao.github.io
+# 狗屎 · 文章站
 
-文章站。只有文章和「狗屎」这个名字。
+一个单文件文章站：首屏只有大字名字「狗屎」，下面是文章列表，点进去是阅读页（含目录、阅读进度、代码高亮、水印）。除名字之外不放任何个人信息。
 
-- `index.html` — 全部页面、样式与脚本（单文件）
-- `articles/` — 文章 Markdown
-- `articles/manifest.json` — 文章清单（决定列表与排序）
-- `tools/build-inline.py` — 把文章内联进 HTML，供单文件预览兜底
-- `.nojekyll` — 关闭 GitHub Pages 的 Jekyll 处理，让 `.md` 按原样提供
+线上地址：<https://fcn-huangziyao.github.io/>
+
+## 目录结构
+
+```
+index.html              页面全部内容：样式、脚本、内联文章数据都在这里
+articles/*.md           文章原文
+articles/manifest.json  文章清单，决定收录哪些文件以及同日期文章的先后
+tools/build-inline.py   把 articles/ 的内容写进 index.html 的 INLINE 区
+.nojekyll               关闭 GitHub Pages 的 Jekyll 处理，让 .md 按原文提供
+```
 
 ## 本地预览
-
-页面用 `fetch` 读取 Markdown，直接双击打开 `index.html` 会被浏览器的 `file://` 策略拦住（此时会用内联的副本兜底，但新增文章不会同步）。正常预览用本地服务：
 
 ```bash
 cd ~/Projects/personal_page
 python3 -m http.server 8000
 ```
 
-打开 <http://localhost:8000>。
+打开 <http://localhost:8000>。不要直接双击 `index.html`：`file://` 下浏览器的 `fetch` 会被拦，页面只能显示 index.html 里内联的那份副本。
 
-## 发布
+## 加一篇文章
 
-仓库是 `fcn-huangziyao/fcn-huangziyao.github.io`，默认分支 `main`，GitHub Pages 从根目录发布：
-
-```bash
-git add .
-git commit -m "update"
-git push
-```
-
-推送后 Pages 自动重建，地址是 <https://fcn-huangziyao.github.io/>。
-
-> 注意：页面根目录必须保留 `.nojekyll`，否则 GitHub Pages 会用 Jekyll 处理 Markdown，`articles/*.md` 会被改写、`fetch` 取不到原文。
-
-## 加一篇新文章
-
-1. 在 `articles/` 新建 `.md`，文件名即地址，例如 `my-post.md`；
-2. 在 `articles/manifest.json` 的 `articles` 数组里加一条：
+1. 在 `articles/` 下新建 Markdown，文件名就是 URL，例如 `my-post.md`；
+2. 在 `articles/manifest.json` 的 `articles` 数组里追加一项（**数组顺序决定同日期文章的先后**）：
 
    ```json
    { "file": "my-post.md", "date": "2026-12-22" }
    ```
 
-3. 提交推送。
+3. 重新生成内联数据：
 
-文章开头可选写元信息：
+   ```bash
+   python3 tools/build-inline.py
+   ```
+
+4. 提交并推送。
+
+第 3 步别省。页面渲染文章列表时**先用 index.html 里的内联数据**，再在 900ms 后尝试 `fetch` 网络上的 md 做刷新；在豆包预览、单文件分发这类 `fetch` 不可用的环境里，没跑脚本新文章就不会出现。GitHub Pages 上有网络，能兜住，但不建议依赖。
+
+## 排序
+
+`date` 倒序；日期相同则按 `manifest.json` 里的数组顺序。所以「（一）」要排在「（二）」前面，就把（一）写在数组前面。文章页底部的上一篇/下一篇也按这个顺序走。
+
+## 文章头部的元信息（可选）
 
 ```markdown
 ---
@@ -55,23 +57,31 @@ tags: 标签一, 标签二
 ---
 ```
 
-不写 `title` 会取正文第一个 `# 标题`；不写 `summary` 会取正文第一段。正文开头的 H1 不会重复渲染（标题已经显示在文章头部）。
+- 没有 `title` 就取正文第一个 `# 标题`；正文里的这个 H1 不会重复渲染；
+- 没有 `summary` 就取正文第一段；
+- `date` 同时写在清单和头部时，以清单为准。
 
 ## 水印
 
-阅读页正文区域的水印由 `index.html` 里的 `buildWatermark()` 生成，文字取自 `SITE.name`。改名字要同时改 `SITE.name` 和页面中硬编码的几处「狗屎」（导航、页脚、`<title>`、`hero-name`）。
+阅读页正文区覆盖着一层斜向重复的「狗屎」，文字取自 `index.html` 里的 `SITE.name`，由 `buildWatermark()` 生成；亮色主题下自动转成浅黑，打印时保留。
 
-## 单文件预览
+改名字要同时改：`SITE.name`、`<title>`、顶栏的品牌字、首屏 `.hero-name`、页脚 `.fname`。
 
-`index.html` 里有一段 `INLINE` 区域，保存了所有文章的副本，用于直接打开文件或发布成单文件时兜底。新增文章后想让单文件版本也带上新文章：
+## 亮色 / 暗色
+
+右上角按钮切换，选择存在 localStorage（key `goushi-theme`），默认暗色。亮色是 `#f7f5ef` 暖白底，变量和局部覆盖都在 `index.html` 的「亮色主题」注释块里。
+
+## 发布
 
 ```bash
-python3 tools/build-inline.py
+git add .
+git commit -m "update"
+git push
 ```
 
-线上是实时 `fetch`，不跑这个脚本不影响内容。
+`main` 分支推送后 GitHub Pages 自动重建，约半分钟生效。仓库必须保留 `.nojekyll`，否则 Jekyll 会处理 `articles/*.md`。
 
 ## 依赖
 
-- marked 12（Markdown 渲染）、highlight.js 11（代码高亮），走 jsDelivr CDN；
-- 字体走 `miaoda.feishu.cn` 镜像，加载失败自动回退系统字体。
+- marked 12.0.2（Markdown 渲染）、highlight.js 11.9.0（代码高亮），走 jsDelivr CDN；
+- 字体走 `miaoda.feishu.cn` 镜像，加载失败回退系统字体。
