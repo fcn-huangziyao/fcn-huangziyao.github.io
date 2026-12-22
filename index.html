@@ -667,279 +667,7 @@ footer a:hover{color:var(--lime);border-bottom-color:var(--lime)}
 </footer>
 
 <!-- INLINE:START -->
-<script type="application/json" id="siteArticles">[{"file": "context-engineering-2.md", "date": "2026-12-17", "body": "---
-title: \"上下文工程（二）：生产环境上下文踩坑复盘与全链路排查实战\"
-date: 2026-12-17
----
-# 上下文工程（二）：生产环境上下文踩坑复盘与全链路排查实战
-
-架构图画得再漂亮，放到线上高并发、多工具、长链路的真实流量里，依然会遇到各种意想不到的坑。相比第一篇侧重的分层与状态建模，这篇想聚焦**线上已经跑起来的上下文链路**，复盘几个典型故障场景，并沉淀一套能直接照着查问题的定位方法。
-
-## 一、线上常见的四个上下文“暗坑”
-
-### 1. 工具报错返回长堆栈，把有效信息挤出注意力焦点
-很多内部微服务或数据库查询工具在报错时，会把完整的异常堆栈、SQL 语句甚至几百行配置 dump 回给 Agent。单次看几千字不算太大，但一旦遇到网络抖动、参数格式不对，模型连续重试三四次，上下文里就会堆满一万多字的红色报错。后续推理时，模型要么死磕同一个错误参数，要么把最初用户的核心限制条件给“淹没”掉。
-
-### 2. 检索结果“看起来相关，实则带偏方向”
-做代码或知识库辅助时，向量检索经常召回一批字面高度相似、但适用版本或业务域完全不同的片段。如果不做去重、排序截断和相关性过滤，直接把 Top-10 全塞进上下文，模型非常喜欢“强行圆谎”——把旧接口的用法套在新服务上，还解释得头头是道。
-
-### 3. 异步回调与并发写状态导致的“时间线错乱”
-当 Agent 同时触发多个并行工具，或者等待外部异步事件回填结果时，如果多个协程直接往同一份共享上下文列表里 `append`，消息顺序就可能乱掉。更隐蔽的是，工具 A 刚返回“处理中”，工具 B 随后返回“已完成”，结果因为异步完成顺序反转，上下文里先看到“已完成”再看到“处理中”，模型对当前任务阶段就会产生严重误判。
-
-### 4. 多轮压缩后的“语义漂移”
-做自动上下文压缩时，如果每次只用一小段 Prompt 让模型总结“目前进展”，跑个十几二十轮后，原本严谨的业务条件（例如“仅限华东区、已开票、金额大于 500 元的订单”）可能会被逐步模糊成“符合条件的订单”。这种漂移单看某一轮很难察觉，但积累到关键决策点就会引发越权或错算。
-
-## 二、用“预算分配器 + 异常清洗”守住上下文底线
-
-在生产链路上，我更倾向于把上下文拼装做成带硬预算和清洗规则的流水线：先做内容清洗（截断堆栈、剔除重复片段），再按各区块的 Token 预算分配额度，最后记录每段内容的来源与裁剪标记，方便事后审计。
-
-下面是一个可运行的 Python 示例，展示带区块预算、堆栈清洗和去重能力的上下文组装器：
-
-```python
-from dataclasses import dataclass, field
-
-
-@dataclass
-class ContextChunk:
-    section: str  # \"system\" | \"state\" | \"retrieval\" | \"history\"
-    text: str
-    priority: int = 50
-    source_id: str = \"\"
-    truncated: bool = False
-
-
-@dataclass
-class AssemblyReport:
-    final_prompt: str
-    used_chars: dict[str, int] = field(default_factory=dict)
-    dropped_sources: list[str] = field(default_factory=list)
-
-
-class BudgetedContextAssembler:
-    def __init__(self, section_budgets: dict[str, int]):
-        # 这里用字符数作轻量预算示意；生产环境建议替换为对应模型的 tokenizer 计数
-        self.section_budgets = section_budgets
-
-    @staticmethod
-    def sanitize_error_trace(text: str, max_lines: int = 8) -> str:
-        lines = text.splitlines()
-        if len(lines) <= max_lines:
-            return text
-        head = lines[:4]
-        tail = lines[-3:]
-        omitted = len(lines) - len(head) - len(tail)
-        return \"\n\".join([*head, f\"... ({omitted} traceback lines omitted) ...\", *tail])
-
-    def assemble(self, chunks: list[ContextChunk]) -> AssemblyReport:
-        report = AssemblyReport(final_prompt=\"\")
-        seen_texts: set[str] = set()
-        grouped: dict[str, list[ContextChunk]] = {k: [] for k in self.section_budgets}
-
-        for ch in chunks:
-            cleaned = self.sanitize_error_trace(ch.text) if ch.section == \"history\" else ch.text
-            norm_key = \" \".join(cleaned.split())
-            if norm_key in seen_texts:
-                report.dropped_sources.append(ch.source_id or \"duplicate_chunk\")
-                continue
-            seen_texts.add(norm_key)
-            if ch.section in grouped:
-                grouped[ch.section].append(
-                    ContextChunk(
-                        section=ch.section,
-                        text=cleaned,
-                        priority=ch.priority,
-                        source_id=ch.source_id,
-                        truncated=cleaned != ch.text,
-                    )
-                )
-
-        rendered_sections: list[str] = []
-        for sec, budget in self.section_budgets.items():
-            items = sorted(grouped[sec], key=lambda x: x.priority, reverse=True)
-            used = 0
-            kept_texts: list[str] = []
-            for item in items:
-                remain = budget - used
-                if remain <= 0:
-                    report.dropped_sources.append(item.source_id or f\"{sec}_over_budget\")
-                    continue
-                if len(item.text) <= remain:
-                    kept_texts.append(item.text)
-                    used += len(item.text)
-                else:
-                    kept_texts.append(item.text[:remain] + \"...[TRUNCATED]\")
-                    used = budget
-                    report.dropped_sources.append(item.source_id or f\"{sec}_partial\")
-            report.used_chars[sec] = used
-            if kept_texts:
-                rendered_sections.append(f\"<{sec.upper()}>\n\" + \"\n---\n\".join(kept_texts) + f\"\n</{sec.upper()}>\")
-
-        report.final_prompt = \"\n\n\".join(rendered_sections)
-        return report
-
-
-if __name__ == \"__main__\":
-    assembler = BudgetedContextAssembler(
-        section_budgets={\"system\": 200, \"state\": 200, \"retrieval\": 250, \"history\": 300}
-    )
-    sample_chunks = [
-        ContextChunk(\"system\", \"你是资深 SRE 助手，结论必须基于已核实的日志证据。\", 100, \"sys_base\"),
-        ContextChunk(\"state\", \"incident_id=INC-409; service=billing-api; env=prod\", 100, \"state_01\"),
-        ContextChunk(\"retrieval\", \"billing-api 502 常见原因为连接池耗尽或下游超时。\", 80, \"doc_1\"),
-        ContextChunk(\"retrieval\", \"billing-api 502 常见原因为连接池耗尽或下游超时。\", 70, \"doc_dup\"),
-        ContextChunk(
-            \"history\",
-            \"\n\".join([f\"Traceback line {i}\" for i in range(1, 20)]) + \"\nTimeoutError: upstream 504\",
-            90,
-            \"tool_err_1\",
-        ),
-    ]
-    out = assembler.assemble(sample_chunks)
-    print(\"Used chars:\", out.used_chars)
-    print(\"Dropped:\", out.dropped_sources)
-    print(\"\n\" + out.final_prompt)
-```
-
-这套组装器把“清洗—去重—预算分配—丢弃审计”显式落在了代码里。即使线上出了错，也能直接从 `AssemblyReport` 看到哪条文档被去重了、哪段历史因为预算不足被截断了。
-
-## 三、线上故障排查定位思路：从现象反推上下文快照
-
-当线上出现回答不稳定、漏条件、乱调用或延迟突增时，建议按下面这套排查路径快速定位，尽量避免靠猜改提示词：
-
-1. **绑定单次请求的 `run_id` 与 `step_id`，还原 exact input**：在上下文拼装出口处打结构化日志（或存入对象存储采样），记录每一次 LLM 调用实际收到的消息列表、各段长度以及被丢弃/压缩的条目清单。没有 exact input 的排查，本质上都是在盲猜。
-2. **用“反事实裁剪法”做最小复现**：拿一条线上出错的真实请求快照，做两组对照试验：
-   - 把检索片段或旧工具输出删掉一半再跑，看错误是否消失；如果消失，说明是**噪声干扰或上下文过载**。
-   - 把系统约束和关键状态单拎出来放在最前面，看模型是否恢复正常；如果恢复，说明是**位置衰减或压缩丢失**。
-3. **检查工具契约与返回格式的“边缘输入”**：很多模型行为异常，根源不在主流程，而在某个冷门工具返回了 `null`、空数组、HTML 错误页或超大 JSON。顺着调用链看每个工具在正常、空结果、超时、报错四种状态下的输出形态，把脏输出挡在进入上下文之前。
-4. **建立回归测试集固化每一次踩坑**：每次定位出一个由上下文引发的线上问题，就把当时触发问题的精简上下文快照和断言规则存进回归用例。这样下次调整分块策略、检索阈值或压缩逻辑时，能立刻知道有没有把老问题重新带回来。
-"}, {"file": "context-engineering-1.md", "date": "2026-12-17", "body": "---
-title: \"上下文工程（一）：Agent 运行时的上下文分层架构与状态治理\"
-date: 2026-12-17
----
-# 上下文工程（一）：Agent 运行时的上下文分层架构与状态治理
-
-在把单轮问答的 Prompt 拼装升级为多轮、多工具、长周期的 Agent 系统后，团队里最先暴露出来的往往不是模型智商不够，而是上下文失控。早期我们习惯把系统指令、用户画像、历史对话、工具返回和检索片段一股脑塞进同一段文本里，结果随着会话轮数增加，首字延迟攀升、缓存命中率跳水，更糟糕的是模型开始“记混”早期工具输出里的过期状态。
-
-后来翻看主流 Agent 框架的调度循环和推理引擎的 KV Cache 机制才意识到，**上下文工程本质上是一套面向 LLM 注意力窗口与推理缓存的内存与状态治理系统**。如果把大模型视作 CPU，上下文窗口就是它的寄存器加工作内存，上下文工程做的就是编排什么进内存、怎么换出、怎么保持一致性。
-
-## 一、上下文分层：按生命周期与变更频率切分
-
-把所有信息平铺在同一个 `messages` 列表里，最大的隐患是**不同生命周期的数据被绑死在同一条变更轨迹上**。一条工具调用返回的几千字 JSON 可能会在三轮之后失效，但它的出现却打断了前面整段前缀的 Prefix Cache 复用。
-
-我们在内部实践里把运行时上下文拆成四个相对独立的层次，各自对应不同的刷新策略与存储介质：
-
-1. **静态基座层（Static Base）**：包含核心角色定义、不可变的输出契约、安全红线与全局工具 Schema。这一层在单次部署版本内几乎不变，必须严格放在 Prompt 最头部，最大化命中推理侧的 Prefix Cache，同时避免把动态时间戳、用户 ID 或实验开关塞进这里。
-2. **会话状态层（Session State）**：记录当前任务的目标、已确认的参数、中间变量与外部副作用句柄（例如已创建的工单号、事务状态）。这一层强调**结构化与幂等覆盖**，而不是无限追加自然语言流水账。
-3. **episodic 轨迹层（Episode / Working Log）**：即常规的多轮对话与工具调用/观察记录。它是增长最快的区域，也是“上下文腐化（Context Rot）”的主发源地——长上下文里夹杂大量冗余重试、长堆栈或已过期的查询结果，会稀释模型对关键约束的注意力。
-4. **按需检索层（Ephemeral Retrieval）**：RAG 片段、代码库符号、外部文档摘要等。这类内容生命周期最短，通常只在当前这一步推理需要时注入，用完即丢或按相关性淘汰，不应永久沉淀进主对话历史。
-
-这里有一个容易踩的边界场景：**工具 Schema 的动态裁剪**。很多团队为了省 Token，会根据当前状态机动态增减 `tools` 列表。听起来很聪明，但在部分推理引擎和网关实现中，一旦工具定义数组发生变更，会导致整段系统前缀的缓存失效，甚至触发模型对先前轮次工具调用格式的困惑。更稳妥的做法是保持工具声明集合相对稳定，在系统提示或状态层里明确当前阶段允许调用的工具集，只在工具数量极其庞大、确实超出上下文预算时再做分桶路由。
-
-## 二、状态治理：用“结构化快照 + 增量事件”替代纯文本滚雪球
-
-纯靠 `messages.append(...)` 滚雪球式拼接历史，在短任务里没问题，一旦任务超过十几步、涉及多分支试错或人工介入，就会出现两个典型痛点：一是压缩摘要时把关键约束（比如“只退款不取消订单”“跳过已失败的校验节点”）弄丢；二是回滚或重试某个子步骤时，历史消息里残留的脏状态误导后续决策。
-
-我们在状态治理上采用了一种折中方案：**外部维护一份强类型的 `State` 对象作为真源（Source of Truth），每次进入推理循环前，由 Context Builder 根据当前状态渲染出视图（View）**。历史消息依然保留，但对已经完成、且结果已沉淀到结构化状态中的长输出，允许做“观察值裁剪（Observation Masking / Compaction）”，即把几千字的原始工具输出替换为带关键摘要和引用 ID 的短占位。
-
-下面是一个简化的可运行示意，演示如何把原始工具输出折叠为状态快照与轻量引用，同时保留最近几轮的完整细节：
-
-```python
-from dataclasses import dataclass, field
-from typing import Any
-
-
-@dataclass
-class Message:
-    role: str
-    content: str
-    meta: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class AgentContextState:
-    goal: str
-    facts: dict[str, Any] = field(default_factory=dict)
-    pending_actions: list[str] = field(default_factory=list)
-    history: list[Message] = field(default_factory=list)
-
-
-class ContextCompactor:
-    def __init__(self, max_raw_tool_chars: int = 400, keep_recent_turns: int = 4):
-        self.max_raw_tool_chars = max_raw_tool_chars
-        self.keep_recent_turns = keep_recent_turns
-
-    def build_messages(self, state: AgentContextState) -> list[Message]:
-        system_view = self._render_state_header(state)
-        compacted_history = self._compact_history(state.history)
-        return [Message(role=\"system\", content=system_view), *compacted_history]
-
-    def _render_state_header(self, state: AgentContextState) -> str:
-        facts_lines = [f\"- {k}: {v}\" for k, v in state.facts.items()] or [\"- (none)\"]
-        pending_lines = [f\"- {item}\" for item in state.pending_actions] or [\"- (none)\"]
-        return (
-            \"[WORKING STATE SNAPSHOT]\n\"
-            f\"Goal: {state.goal}\n\"
-            \"Confirmed Facts:\n\" + \"\n\".join(facts_lines) + \"\n\"
-            \"Pending Actions:\n\" + \"\n\".join(pending_lines)
-        )
-
-    def _compact_history(self, history: list[Message]) -> list[Message]:
-        cutoff = max(0, len(history) - self.keep_recent_turns)
-        result: list[Message] = []
-        for idx, msg in enumerate(history):
-            is_old_tool = (
-                idx < cutoff
-                and msg.role == \"tool\"
-                and len(msg.content) > self.max_raw_tool_chars
-            )
-            if is_old_tool:
-                ref_id = msg.meta.get(\"artifact_id\", f\"tool_msg_{idx}\")
-                preview = msg.content[:120].replace(\"\n\", \" \")
-                result.append(
-                    Message(
-                        role=\"tool\",
-                        content=(
-                            f\"[Compacted artifact={ref_id}, len={len(msg.content)}] \"
-                            f\"Preview: {preview}...\"
-                        ),
-                        meta={**msg.meta, \"compacted\": True},
-                    )
-                )
-            else:
-                result.append(msg)
-        return result
-
-
-if __name__ == \"__main__\":
-    state = AgentContextState(
-        goal=\"排查订单 900182 支付超时并给出补偿方案\",
-        facts={\"order_id\": \"900182\", \"payment_status\": \"TIMEOUT\", \"user_tier\": \"VIP\"},
-        pending_actions=[\"核对网关回调日志\", \"确认是否触发重复扣款\"],
-        history=[
-            Message(\"user\", \"帮我查一下订单 900182 为什么支付超时\"),
-            Message(\"assistant\", \"我去拉取网关日志和账务流水。\", {\"turn\": 1}),
-            Message(\"tool\", \"LOG_LINE \" * 120, {\"turn\": 1, \"artifact_id\": \"art_gw_01\"}),
-            Message(\"assistant\", \"初步看到 14:02 存在一次上游 504。\", {\"turn\": 2}),
-            Message(\"tool\", '{\"tx_count\": 1, \"status\": \"PENDING\"}', {\"turn\": 2, \"artifact_id\": \"art_tx_02\"}),
-            Message(\"user\", \"顺便看下是不是用户余额不足导致的\"),
-        ],
-    )
-    compactor = ContextCompactor(max_raw_tool_chars=100, keep_recent_turns=2)
-    for m in compactor.build_messages(state):
-        print(f\"--- {m.role.upper()} ---\n{m.content}\n\")
-```
-
-这段代码的出发点很务实：**不是一上来就调 LLM 做全量摘要**。全量摘要不仅费钱费时，还容易把“没查到”写成“已确认不存在”。先把长工具输出折叠成带 `artifact_id` 的短占位，只有当历史长度真的逼近预算上限、且旧轮次里的结论尚未进入 `facts` 时，再触发有针对性的状态提炼。
-
-## 三、边界场景与排查定位思路
-
-在实际运行中，上下文架构出问题往往表现为“模型开始胡说八道”或“明明前面说过却忘了”。排查时不要盲目改 Prompt，建议按以下四步收敛根因：
-
-1. **先看最终发给模型的完整 Payload，而不是看业务代码里的 State**：很多 Bug 源于序列化或拼装顺序错位，比如把上一轮失败的工具调用和下一轮的新指令拼成了冲突的上下文，或者 `system` 块被意外插到了 `assistant` 消息后面。
-2. **比对相邻两轮的 Prompt 前缀差异（Prefix Diff）**：如果某几轮突然变慢或缓存命中率暴跌，检查是不是在静态层或历史头部塞入了动态字段（如请求 trace_id、实时时间、随机排序的检索结果）。哪怕开头多了一个空格，也可能让整段 KV Cache 失效。
-3. **定位“信息丢失”发生在哪一跳**：如果模型遗忘了某个约束，按时间线回溯该约束首次出现的位置、历次 `compact` / 摘要的输入输出，以及 `state.facts` 的更新记录。常见原因是约束只存在于某条早期的 `assistant` 思考文本中，既没写进 `state`，又在压缩时被当成普通闲聊裁掉了。
-4. **检查检索注入与指令边界是否混杂**：当外部文档或工具返回里包含类似系统指令的文本，或者检索片段太多把真实用户意图挤到“中间失忆区（Lost in the Middle）”时，模型容易把外部数据当成控制指令执行，或者忽略关键前提。把外部数据用明确的数据边界包裹并控制注入条数，能解决很大一部分这类诡异行为。
-"}]</script>
+<script type="application/json" id="siteArticles">[{"file": "context-engineering-2.md", "date": "2026-12-17", "b64": "LS0tCnRpdGxlOiAi5LiK5LiL5paH5bel56iL77yI5LqM77yJ77ya55Sf5Lqn546v5aKD5LiK5LiL5paH6Lip5Z2R5aSN55uY5LiO5YWo6ZO+6Lev5o6S5p+l5a6e5oiYIgpkYXRlOiAyMDI2LTEyLTE3Ci0tLQojIOS4iuS4i+aWh+W3peeoi++8iOS6jO+8ie+8mueUn+S6p+eOr+Wig+S4iuS4i+aWh+i4qeWdkeWkjeebmOS4juWFqOmTvui3r+aOkuafpeWunuaImAoK5p625p6E5Zu+55S75b6X5YaN5ryC5Lqu77yM5pS+5Yiw57q/5LiK6auY5bm25Y+R44CB5aSa5bel5YW344CB6ZW/6ZO+6Lev55qE55yf5a6e5rWB6YeP6YeM77yM5L6d54S25Lya6YGH5Yiw5ZCE56eN5oSP5oOz5LiN5Yiw55qE5Z2R44CC55u45q+U56ys5LiA56+H5L6n6YeN55qE5YiG5bGC5LiO54q25oCB5bu65qih77yM6L+Z56+H5oOz6IGa54SmKirnur/kuIrlt7Lnu4/ot5HotbfmnaXnmoTkuIrkuIvmlofpk77ot68qKu+8jOWkjeebmOWHoOS4quWFuOWei+aVhemanOWcuuaZr++8jOW5tuayiea3gOS4gOWll+iDveebtOaOpeeFp+edgOafpemXrumimOeahOWumuS9jeaWueazleOAggoKIyMg5LiA44CB57q/5LiK5bi46KeB55qE5Zub5Liq5LiK5LiL5paH4oCc5pqX5Z2R4oCdCgojIyMgMS4g5bel5YW35oql6ZSZ6L+U5Zue6ZW/5aCG5qCI77yM5oqK5pyJ5pWI5L+h5oGv5oyk5Ye65rOo5oSP5Yqb54Sm54K5CuW+iOWkmuWGhemDqOW+ruacjeWKoeaIluaVsOaNruW6k+afpeivouW3peWFt+WcqOaKpemUmeaXtu+8jOS8muaKiuWujOaVtOeahOW8guW4uOWghuagiOOAgVNRTCDor63lj6XnlJroh7Plh6Dnmb7ooYzphY3nva4gZHVtcCDlm57nu5kgQWdlbnTjgILljZXmrKHnnIvlh6DljYPlrZfkuI3nrpflpKrlpKfvvIzkvYbkuIDml6bpgYfliLDnvZHnu5zmipbliqjjgIHlj4LmlbDmoLzlvI/kuI3lr7nvvIzmqKHlnovov57nu63ph43or5XkuInlm5vmrKHvvIzkuIrkuIvmlofph4zlsLHkvJrloIbmu6HkuIDkuIflpJrlrZfnmoTnuqLoibLmiqXplJnjgILlkI7nu63mjqjnkIbml7bvvIzmqKHlnovopoHkuYjmrbvno5XlkIzkuIDkuKrplJnor6/lj4LmlbDvvIzopoHkuYjmiormnIDliJ3nlKjmiLfnmoTmoLjlv4PpmZDliLbmnaHku7bnu5nigJzmt7nmsqHigJ3mjonjgIIKCiMjIyAyLiDmo4DntKLnu5PmnpzigJznnIvotbfmnaXnm7jlhbPvvIzlrp7liJnluKblgY/mlrnlkJHigJ0K5YGa5Luj56CB5oiW55+l6K+G5bqT6L6F5Yqp5pe277yM5ZCR6YeP5qOA57Si57uP5bi45Y+s5Zue5LiA5om55a2X6Z2i6auY5bqm55u45Ly844CB5L2G6YCC55So54mI5pys5oiW5Lia5Yqh5Z+f5a6M5YWo5LiN5ZCM55qE54mH5q6144CC5aaC5p6c5LiN5YGa5Y676YeN44CB5o6S5bqP5oiq5pat5ZKM55u45YWz5oCn6L+H5ruk77yM55u05o6l5oqKIFRvcC0xMCDlhajloZ7ov5vkuIrkuIvmlofvvIzmqKHlnovpnZ7luLjllpzmrKLigJzlvLrooYzlnIbosI7igJ3igJTigJTmiorml6fmjqXlj6PnmoTnlKjms5XlpZflnKjmlrDmnI3liqHkuIrvvIzov5jop6Pph4rlvpflpLTlpLTmmK/pgZPjgIIKCiMjIyAzLiDlvILmraXlm57osIPkuI7lubblj5HlhpnnirbmgIHlr7zoh7TnmoTigJzml7bpl7Tnur/plJnkubHigJ0K5b2TIEFnZW50IOWQjOaXtuinpuWPkeWkmuS4quW5tuihjOW3peWFt++8jOaIluiAheetieW+heWklumDqOW8guatpeS6i+S7tuWbnuWhq+e7k+aenOaXtu+8jOWmguaenOWkmuS4quWNj+eoi+ebtOaOpeW+gOWQjOS4gOS7veWFseS6q+S4iuS4i+aWh+WIl+ihqOmHjCBgYXBwZW5kYO+8jOa2iOaBr+mhuuW6j+WwseWPr+iDveS5seaOieOAguabtOmakOiUveeahOaYr++8jOW3peWFtyBBIOWImui/lOWbnuKAnOWkhOeQhuS4reKAne+8jOW3peWFtyBCIOmaj+WQjui/lOWbnuKAnOW3suWujOaIkOKAne+8jOe7k+aenOWboOS4uuW8guatpeWujOaIkOmhuuW6j+WPjei9rO+8jOS4iuS4i+aWh+mHjOWFiOeci+WIsOKAnOW3suWujOaIkOKAneWGjeeci+WIsOKAnOWkhOeQhuS4reKAne+8jOaooeWei+WvueW9k+WJjeS7u+WKoemYtuauteWwseS8muS6p+eUn+S4pemHjeivr+WIpOOAggoKIyMjIDQuIOWkmui9ruWOi+e8qeWQjueahOKAnOivreS5iea8guenu+KAnQrlgZroh6rliqjkuIrkuIvmlofljovnvKnml7bvvIzlpoLmnpzmr4/mrKHlj6rnlKjkuIDlsI/mrrUgUHJvbXB0IOiuqeaooeWei+aAu+e7k+KAnOebruWJjei/m+WxleKAne+8jOi3keS4quWNgeWHoOS6jOWNgei9ruWQju+8jOWOn+acrOS4peiwqOeahOS4muWKoeadoeS7tu+8iOS+i+WmguKAnOS7hemZkOWNjuS4nOWMuuOAgeW3suW8gOelqOOAgemHkemineWkp+S6jiA1MDAg5YWD55qE6K6i5Y2V4oCd77yJ5Y+v6IO95Lya6KKr6YCQ5q2l5qih57OK5oiQ4oCc56ym5ZCI5p2h5Lu255qE6K6i5Y2V4oCd44CC6L+Z56eN5ryC56e75Y2V55yL5p+Q5LiA6L2u5b6I6Zq+5a+f6KeJ77yM5L2G56ev57Sv5Yiw5YWz6ZSu5Yaz562W54K55bCx5Lya5byV5Y+R6LaK5p2D5oiW6ZSZ566X44CCCgojIyDkuozjgIHnlKjigJzpooTnrpfliIbphY3lmaggKyDlvILluLjmuIXmtJfigJ3lrojkvY/kuIrkuIvmloflupXnur8KCuWcqOeUn+S6p+mTvui3r+S4iu+8jOaIkeabtOWAvuWQkeS6juaKiuS4iuS4i+aWh+aLvOijheWBmuaIkOW4puehrOmihOeul+WSjOa4hea0l+inhOWImeeahOa1geawtOe6v++8muWFiOWBmuWGheWuuea4hea0l++8iOaIquaWreWghuagiOOAgeWJlOmZpOmHjeWkjeeJh+aute+8ie+8jOWGjeaMieWQhOWMuuWdl+eahCBUb2tlbiDpooTnrpfliIbphY3pop3luqbvvIzmnIDlkI7orrDlvZXmr4/mrrXlhoXlrrnnmoTmnaXmupDkuI7oo4HliarmoIforrDvvIzmlrnkvr/kuovlkI7lrqHorqHjgIIKCuS4i+mdouaYr+S4gOS4quWPr+i/kOihjOeahCBQeXRob24g56S65L6L77yM5bGV56S65bim5Yy65Z2X6aKE566X44CB5aCG5qCI5riF5rSX5ZKM5Y676YeN6IO95Yqb55qE5LiK5LiL5paH57uE6KOF5Zmo77yaCgpgYGBweXRob24KZnJvbSBkYXRhY2xhc3NlcyBpbXBvcnQgZGF0YWNsYXNzLCBmaWVsZAoKCkBkYXRhY2xhc3MKY2xhc3MgQ29udGV4dENodW5rOgogICAgc2VjdGlvbjogc3RyICAjICJzeXN0ZW0iIHwgInN0YXRlIiB8ICJyZXRyaWV2YWwiIHwgImhpc3RvcnkiCiAgICB0ZXh0OiBzdHIKICAgIHByaW9yaXR5OiBpbnQgPSA1MAogICAgc291cmNlX2lkOiBzdHIgPSAiIgogICAgdHJ1bmNhdGVkOiBib29sID0gRmFsc2UKCgpAZGF0YWNsYXNzCmNsYXNzIEFzc2VtYmx5UmVwb3J0OgogICAgZmluYWxfcHJvbXB0OiBzdHIKICAgIHVzZWRfY2hhcnM6IGRpY3Rbc3RyLCBpbnRdID0gZmllbGQoZGVmYXVsdF9mYWN0b3J5PWRpY3QpCiAgICBkcm9wcGVkX3NvdXJjZXM6IGxpc3Rbc3RyXSA9IGZpZWxkKGRlZmF1bHRfZmFjdG9yeT1saXN0KQoKCmNsYXNzIEJ1ZGdldGVkQ29udGV4dEFzc2VtYmxlcjoKICAgIGRlZiBfX2luaXRfXyhzZWxmLCBzZWN0aW9uX2J1ZGdldHM6IGRpY3Rbc3RyLCBpbnRdKToKICAgICAgICAjIOi/memHjOeUqOWtl+espuaVsOS9nOi9u+mHj+mihOeul+ekuuaEj++8m+eUn+S6p+eOr+Wig+W7uuiuruabv+aNouS4uuWvueW6lOaooeWei+eahCB0b2tlbml6ZXIg6K6h5pWwCiAgICAgICAgc2VsZi5zZWN0aW9uX2J1ZGdldHMgPSBzZWN0aW9uX2J1ZGdldHMKCiAgICBAc3RhdGljbWV0aG9kCiAgICBkZWYgc2FuaXRpemVfZXJyb3JfdHJhY2UodGV4dDogc3RyLCBtYXhfbGluZXM6IGludCA9IDgpIC0+IHN0cjoKICAgICAgICBsaW5lcyA9IHRleHQuc3BsaXRsaW5lcygpCiAgICAgICAgaWYgbGVuKGxpbmVzKSA8PSBtYXhfbGluZXM6CiAgICAgICAgICAgIHJldHVybiB0ZXh0CiAgICAgICAgaGVhZCA9IGxpbmVzWzo0XQogICAgICAgIHRhaWwgPSBsaW5lc1stMzpdCiAgICAgICAgb21pdHRlZCA9IGxlbihsaW5lcykgLSBsZW4oaGVhZCkgLSBsZW4odGFpbCkKICAgICAgICByZXR1cm4gIlxuIi5qb2luKFsqaGVhZCwgZiIuLi4gKHtvbWl0dGVkfSB0cmFjZWJhY2sgbGluZXMgb21pdHRlZCkgLi4uIiwgKnRhaWxdKQoKICAgIGRlZiBhc3NlbWJsZShzZWxmLCBjaHVua3M6IGxpc3RbQ29udGV4dENodW5rXSkgLT4gQXNzZW1ibHlSZXBvcnQ6CiAgICAgICAgcmVwb3J0ID0gQXNzZW1ibHlSZXBvcnQoZmluYWxfcHJvbXB0PSIiKQogICAgICAgIHNlZW5fdGV4dHM6IHNldFtzdHJdID0gc2V0KCkKICAgICAgICBncm91cGVkOiBkaWN0W3N0ciwgbGlzdFtDb250ZXh0Q2h1bmtdXSA9IHtrOiBbXSBmb3IgayBpbiBzZWxmLnNlY3Rpb25fYnVkZ2V0c30KCiAgICAgICAgZm9yIGNoIGluIGNodW5rczoKICAgICAgICAgICAgY2xlYW5lZCA9IHNlbGYuc2FuaXRpemVfZXJyb3JfdHJhY2UoY2gudGV4dCkgaWYgY2guc2VjdGlvbiA9PSAiaGlzdG9yeSIgZWxzZSBjaC50ZXh0CiAgICAgICAgICAgIG5vcm1fa2V5ID0gIiAiLmpvaW4oY2xlYW5lZC5zcGxpdCgpKQogICAgICAgICAgICBpZiBub3JtX2tleSBpbiBzZWVuX3RleHRzOgogICAgICAgICAgICAgICAgcmVwb3J0LmRyb3BwZWRfc291cmNlcy5hcHBlbmQoY2guc291cmNlX2lkIG9yICJkdXBsaWNhdGVfY2h1bmsiKQogICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICAgICAgc2Vlbl90ZXh0cy5hZGQobm9ybV9rZXkpCiAgICAgICAgICAgIGlmIGNoLnNlY3Rpb24gaW4gZ3JvdXBlZDoKICAgICAgICAgICAgICAgIGdyb3VwZWRbY2guc2VjdGlvbl0uYXBwZW5kKAogICAgICAgICAgICAgICAgICAgIENvbnRleHRDaHVuaygKICAgICAgICAgICAgICAgICAgICAgICAgc2VjdGlvbj1jaC5zZWN0aW9uLAogICAgICAgICAgICAgICAgICAgICAgICB0ZXh0PWNsZWFuZWQsCiAgICAgICAgICAgICAgICAgICAgICAgIHByaW9yaXR5PWNoLnByaW9yaXR5LAogICAgICAgICAgICAgICAgICAgICAgICBzb3VyY2VfaWQ9Y2guc291cmNlX2lkLAogICAgICAgICAgICAgICAgICAgICAgICB0cnVuY2F0ZWQ9Y2xlYW5lZCAhPSBjaC50ZXh0LAogICAgICAgICAgICAgICAgICAgICkKICAgICAgICAgICAgICAgICkKCiAgICAgICAgcmVuZGVyZWRfc2VjdGlvbnM6IGxpc3Rbc3RyXSA9IFtdCiAgICAgICAgZm9yIHNlYywgYnVkZ2V0IGluIHNlbGYuc2VjdGlvbl9idWRnZXRzLml0ZW1zKCk6CiAgICAgICAgICAgIGl0ZW1zID0gc29ydGVkKGdyb3VwZWRbc2VjXSwga2V5PWxhbWJkYSB4OiB4LnByaW9yaXR5LCByZXZlcnNlPVRydWUpCiAgICAgICAgICAgIHVzZWQgPSAwCiAgICAgICAgICAgIGtlcHRfdGV4dHM6IGxpc3Rbc3RyXSA9IFtdCiAgICAgICAgICAgIGZvciBpdGVtIGluIGl0ZW1zOgogICAgICAgICAgICAgICAgcmVtYWluID0gYnVkZ2V0IC0gdXNlZAogICAgICAgICAgICAgICAgaWYgcmVtYWluIDw9IDA6CiAgICAgICAgICAgICAgICAgICAgcmVwb3J0LmRyb3BwZWRfc291cmNlcy5hcHBlbmQoaXRlbS5zb3VyY2VfaWQgb3IgZiJ7c2VjfV9vdmVyX2J1ZGdldCIpCiAgICAgICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICAgICAgICAgIGlmIGxlbihpdGVtLnRleHQpIDw9IHJlbWFpbjoKICAgICAgICAgICAgICAgICAgICBrZXB0X3RleHRzLmFwcGVuZChpdGVtLnRleHQpCiAgICAgICAgICAgICAgICAgICAgdXNlZCArPSBsZW4oaXRlbS50ZXh0KQogICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICBrZXB0X3RleHRzLmFwcGVuZChpdGVtLnRleHRbOnJlbWFpbl0gKyAiLi4uW1RSVU5DQVRFRF0iKQogICAgICAgICAgICAgICAgICAgIHVzZWQgPSBidWRnZXQKICAgICAgICAgICAgICAgICAgICByZXBvcnQuZHJvcHBlZF9zb3VyY2VzLmFwcGVuZChpdGVtLnNvdXJjZV9pZCBvciBmIntzZWN9X3BhcnRpYWwiKQogICAgICAgICAgICByZXBvcnQudXNlZF9jaGFyc1tzZWNdID0gdXNlZAogICAgICAgICAgICBpZiBrZXB0X3RleHRzOgogICAgICAgICAgICAgICAgcmVuZGVyZWRfc2VjdGlvbnMuYXBwZW5kKGYiPHtzZWMudXBwZXIoKX0+XG4iICsgIlxuLS0tXG4iLmpvaW4oa2VwdF90ZXh0cykgKyBmIlxuPC97c2VjLnVwcGVyKCl9PiIpCgogICAgICAgIHJlcG9ydC5maW5hbF9wcm9tcHQgPSAiXG5cbiIuam9pbihyZW5kZXJlZF9zZWN0aW9ucykKICAgICAgICByZXR1cm4gcmVwb3J0CgoKaWYgX19uYW1lX18gPT0gIl9fbWFpbl9fIjoKICAgIGFzc2VtYmxlciA9IEJ1ZGdldGVkQ29udGV4dEFzc2VtYmxlcigKICAgICAgICBzZWN0aW9uX2J1ZGdldHM9eyJzeXN0ZW0iOiAyMDAsICJzdGF0ZSI6IDIwMCwgInJldHJpZXZhbCI6IDI1MCwgImhpc3RvcnkiOiAzMDB9CiAgICApCiAgICBzYW1wbGVfY2h1bmtzID0gWwogICAgICAgIENvbnRleHRDaHVuaygic3lzdGVtIiwgIuS9oOaYr+i1hOa3sSBTUkUg5Yqp5omL77yM57uT6K665b+F6aG75Z+65LqO5bey5qC45a6e55qE5pel5b+X6K+B5o2u44CCIiwgMTAwLCAic3lzX2Jhc2UiKSwKICAgICAgICBDb250ZXh0Q2h1bmsoInN0YXRlIiwgImluY2lkZW50X2lkPUlOQy00MDk7IHNlcnZpY2U9YmlsbGluZy1hcGk7IGVudj1wcm9kIiwgMTAwLCAic3RhdGVfMDEiKSwKICAgICAgICBDb250ZXh0Q2h1bmsoInJldHJpZXZhbCIsICJiaWxsaW5nLWFwaSA1MDIg5bi46KeB5Y6f5Zug5Li66L+e5o6l5rGg6ICX5bC95oiW5LiL5ri46LaF5pe244CCIiwgODAsICJkb2NfMSIpLAogICAgICAgIENvbnRleHRDaHVuaygicmV0cmlldmFsIiwgImJpbGxpbmctYXBpIDUwMiDluLjop4Hljp/lm6DkuLrov57mjqXmsaDogJflsL3miJbkuIvmuLjotoXml7bjgIIiLCA3MCwgImRvY19kdXAiKSwKICAgICAgICBDb250ZXh0Q2h1bmsoCiAgICAgICAgICAgICJoaXN0b3J5IiwKICAgICAgICAgICAgIlxuIi5qb2luKFtmIlRyYWNlYmFjayBsaW5lIHtpfSIgZm9yIGkgaW4gcmFuZ2UoMSwgMjApXSkgKyAiXG5UaW1lb3V0RXJyb3I6IHVwc3RyZWFtIDUwNCIsCiAgICAgICAgICAgIDkwLAogICAgICAgICAgICAidG9vbF9lcnJfMSIsCiAgICAgICAgKSwKICAgIF0KICAgIG91dCA9IGFzc2VtYmxlci5hc3NlbWJsZShzYW1wbGVfY2h1bmtzKQogICAgcHJpbnQoIlVzZWQgY2hhcnM6Iiwgb3V0LnVzZWRfY2hhcnMpCiAgICBwcmludCgiRHJvcHBlZDoiLCBvdXQuZHJvcHBlZF9zb3VyY2VzKQogICAgcHJpbnQoIlxuIiArIG91dC5maW5hbF9wcm9tcHQpCmBgYAoK6L+Z5aWX57uE6KOF5Zmo5oqK4oCc5riF5rSX4oCU5Y676YeN4oCU6aKE566X5YiG6YWN4oCU5Lii5byD5a6h6K6h4oCd5pi+5byP6JC95Zyo5LqG5Luj56CB6YeM44CC5Y2z5L2/57q/5LiK5Ye65LqG6ZSZ77yM5Lmf6IO955u05o6l5LuOIGBBc3NlbWJseVJlcG9ydGAg55yL5Yiw5ZOq5p2h5paH5qGj6KKr5Y676YeN5LqG44CB5ZOq5q615Y6G5Y+y5Zug5Li66aKE566X5LiN6Laz6KKr5oiq5pat5LqG44CCCgojIyDkuInjgIHnur/kuIrmlYXpmpzmjpLmn6XlrprkvY3mgJ3ot6/vvJrku47njrDosaHlj43mjqjkuIrkuIvmloflv6vnhacKCuW9k+e6v+S4iuWHuueOsOWbnuetlOS4jeeos+WumuOAgea8j+adoeS7tuOAgeS5seiwg+eUqOaIluW7tui/n+eqgeWinuaXtu+8jOW7uuiuruaMieS4i+mdoui/meWll+aOkuafpei3r+W+hOW/q+mAn+WumuS9je+8jOWwvemHj+mBv+WFjemdoOeMnOaUueaPkOekuuivje+8mgoKMS4gKirnu5HlrprljZXmrKHor7fmsYLnmoQgYHJ1bl9pZGAg5LiOIGBzdGVwX2lkYO+8jOi/mOWOnyBleGFjdCBpbnB1dCoq77ya5Zyo5LiK5LiL5paH5ou86KOF5Ye65Y+j5aSE5omT57uT5p6E5YyW5pel5b+X77yI5oiW5a2Y5YWl5a+56LGh5a2Y5YKo6YeH5qC377yJ77yM6K6w5b2V5q+P5LiA5qyhIExMTSDosIPnlKjlrp7pmYXmlLbliLDnmoTmtojmga/liJfooajjgIHlkITmrrXplb/luqbku6Xlj4rooqvkuKLlvIMv5Y6L57yp55qE5p2h55uu5riF5Y2V44CC5rKh5pyJIGV4YWN0IGlucHV0IOeahOaOkuafpe+8jOacrOi0qOS4iumDveaYr+WcqOebsueMnOOAggoyLiAqKueUqOKAnOWPjeS6i+WunuijgeWJquazleKAneWBmuacgOWwj+WkjeeOsCoq77ya5ou/5LiA5p2h57q/5LiK5Ye66ZSZ55qE55yf5a6e6K+35rGC5b+r54Wn77yM5YGa5Lik57uE5a+554Wn6K+V6aqM77yaCiAgIC0g5oqK5qOA57Si54mH5q615oiW5pen5bel5YW36L6T5Ye65Yig5o6J5LiA5Y2K5YaN6LeR77yM55yL6ZSZ6K+v5piv5ZCm5raI5aSx77yb5aaC5p6c5raI5aSx77yM6K+05piO5pivKirlmarlo7DlubLmibDmiJbkuIrkuIvmlofov4fovb0qKuOAggogICAtIOaKiuezu+e7n+e6puadn+WSjOWFs+mUrueKtuaAgeWNleaLjuWHuuadpeaUvuWcqOacgOWJjemdou+8jOeci+aooeWei+aYr+WQpuaBouWkjeato+W4uO+8m+WmguaenOaBouWkje+8jOivtOaYjuaYryoq5L2N572u6KGw5YeP5oiW5Y6L57yp5Lii5aSxKirjgIIKMy4gKirmo4Dmn6Xlt6XlhbflpZHnuqbkuI7ov5Tlm57moLzlvI/nmoTigJzovrnnvJjovpPlhaXigJ0qKu+8muW+iOWkmuaooeWei+ihjOS4uuW8guW4uO+8jOaguea6kOS4jeWcqOS4u+a1geeoi++8jOiAjOWcqOafkOS4quWGt+mXqOW3peWFt+i/lOWbnuS6hiBgbnVsbGDjgIHnqbrmlbDnu4TjgIFIVE1MIOmUmeivr+mhteaIlui2heWkpyBKU09O44CC6aG6552A6LCD55So6ZO+55yL5q+P5Liq5bel5YW35Zyo5q2j5bi444CB56m657uT5p6c44CB6LaF5pe244CB5oql6ZSZ5Zub56eN54q25oCB5LiL55qE6L6T5Ye65b2i5oCB77yM5oqK6ISP6L6T5Ye65oyh5Zyo6L+b5YWl5LiK5LiL5paH5LmL5YmN44CCCjQuICoq5bu656uL5Zue5b2S5rWL6K+V6ZuG5Zu65YyW5q+P5LiA5qyh6Lip5Z2RKirvvJrmr4/mrKHlrprkvY3lh7rkuIDkuKrnlLHkuIrkuIvmloflvJXlj5HnmoTnur/kuIrpl67popjvvIzlsLHmiorlvZPml7bop6blj5Hpl67popjnmoTnsr7nroDkuIrkuIvmloflv6vnhaflkozmlq3oqIDop4TliJnlrZjov5vlm57lvZLnlKjkvovjgILov5nmoLfkuIvmrKHosIPmlbTliIblnZfnrZbnlaXjgIHmo4DntKLpmIjlgLzmiJbljovnvKnpgLvovpHml7bvvIzog73nq4vliLvnn6XpgZPmnInmsqHmnInmiorogIHpl67popjph43mlrDluKblm57mnaXjgIIK"}, {"file": "context-engineering-1.md", "date": "2026-12-17", "b64": "LS0tCnRpdGxlOiAi5LiK5LiL5paH5bel56iL77yI5LiA77yJ77yaQWdlbnQg6L+Q6KGM5pe255qE5LiK5LiL5paH5YiG5bGC5p625p6E5LiO54q25oCB5rK755CGIgpkYXRlOiAyMDI2LTEyLTE3Ci0tLQojIOS4iuS4i+aWh+W3peeoi++8iOS4gO+8ie+8mkFnZW50IOi/kOihjOaXtueahOS4iuS4i+aWh+WIhuWxguaetuaehOS4jueKtuaAgeayu+eQhgoK5Zyo5oqK5Y2V6L2u6Zeu562U55qEIFByb21wdCDmi7zoo4XljYfnuqfkuLrlpJrova7jgIHlpJrlt6XlhbfjgIHplb/lkajmnJ/nmoQgQWdlbnQg57O757uf5ZCO77yM5Zui6Zif6YeM5pyA5YWI5pq06Zyy5Ye65p2l55qE5b6A5b6A5LiN5piv5qih5Z6L5pm65ZWG5LiN5aSf77yM6ICM5piv5LiK5LiL5paH5aSx5o6n44CC5pep5pyf5oiR5Lus5Lmg5oOv5oqK57O757uf5oyH5Luk44CB55So5oi355S75YOP44CB5Y6G5Y+y5a+56K+d44CB5bel5YW36L+U5Zue5ZKM5qOA57Si54mH5q615LiA6IKh6ISR5aGe6L+b5ZCM5LiA5q615paH5pys6YeM77yM57uT5p6c6ZqP552A5Lya6K+d6L2u5pWw5aKe5Yqg77yM6aaW5a2X5bu26L+f5pSA5Y2H44CB57yT5a2Y5ZG95Lit546H6Lez5rC077yM5pu057Of57OV55qE5piv5qih5Z6L5byA5aeL4oCc6K6w5re34oCd5pep5pyf5bel5YW36L6T5Ye66YeM55qE6L+H5pyf54q25oCB44CCCgrlkI7mnaXnv7vnnIvkuLvmtYEgQWdlbnQg5qGG5p6255qE6LCD5bqm5b6q546v5ZKM5o6o55CG5byV5pOO55qEIEtWIENhY2hlIOacuuWItuaJjeaEj+ivhuWIsO+8jCoq5LiK5LiL5paH5bel56iL5pys6LSo5LiK5piv5LiA5aWX6Z2i5ZCRIExMTSDms6jmhI/lipvnqpflj6PkuI7mjqjnkIbnvJPlrZjnmoTlhoXlrZjkuI7nirbmgIHmsrvnkIbns7vnu58qKuOAguWmguaenOaKiuWkp+aooeWei+inhuS9nCBDUFXvvIzkuIrkuIvmlofnqpflj6PlsLHmmK/lroPnmoTlr4TlrZjlmajliqDlt6XkvZzlhoXlrZjvvIzkuIrkuIvmloflt6XnqIvlgZrnmoTlsLHmmK/nvJbmjpLku4DkuYjov5vlhoXlrZjjgIHmgI7kuYjmjaLlh7rjgIHmgI7kuYjkv53mjIHkuIDoh7TmgKfjgIIKCiMjIOS4gOOAgeS4iuS4i+aWh+WIhuWxgu+8muaMieeUn+WRveWRqOacn+S4juWPmOabtOmikeeOh+WIh+WIhgoK5oqK5omA5pyJ5L+h5oGv5bmz6ZO65Zyo5ZCM5LiA5LiqIGBtZXNzYWdlc2Ag5YiX6KGo6YeM77yM5pyA5aSn55qE6ZqQ5oKj5pivKirkuI3lkIznlJ/lkb3lkajmnJ/nmoTmlbDmja7ooqvnu5HmrbvlnKjlkIzkuIDmnaHlj5jmm7Tovajov7nkuIoqKuOAguS4gOadoeW3peWFt+iwg+eUqOi/lOWbnueahOWHoOWNg+WtlyBKU09OIOWPr+iDveS8muWcqOS4iei9ruS5i+WQjuWkseaViO+8jOS9huWug+eahOWHuueOsOWNtOaJk+aWreS6huWJjemdouaVtOauteWJjee8gOeahCBQcmVmaXggQ2FjaGUg5aSN55So44CCCgrmiJHku6zlnKjlhoXpg6jlrp7ot7Xph4zmiorov5DooYzml7bkuIrkuIvmlofmi4bmiJDlm5vkuKrnm7jlr7nni6znq4vnmoTlsYLmrKHvvIzlkIToh6rlr7nlupTkuI3lkIznmoTliLfmlrDnrZbnlaXkuI7lrZjlgqjku4votKjvvJoKCjEuICoq6Z2Z5oCB5Z+65bqn5bGC77yIU3RhdGljIEJhc2XvvIkqKu+8muWMheWQq+aguOW/g+inkuiJsuWumuS5ieOAgeS4jeWPr+WPmOeahOi+k+WHuuWlkee6puOAgeWuieWFqOe6oue6v+S4juWFqOWxgOW3peWFtyBTY2hlbWHjgILov5nkuIDlsYLlnKjljZXmrKHpg6jnvbLniYjmnKzlhoXlh6DkuY7kuI3lj5jvvIzlv4XpobvkuKXmoLzmlL7lnKggUHJvbXB0IOacgOWktOmDqO+8jOacgOWkp+WMluWRveS4reaOqOeQhuS+p+eahCBQcmVmaXggQ2FjaGXvvIzlkIzml7bpgb/lhY3miorliqjmgIHml7bpl7TmiLPjgIHnlKjmiLcgSUQg5oiW5a6e6aqM5byA5YWz5aGe6L+b6L+Z6YeM44CCCjIuICoq5Lya6K+d54q25oCB5bGC77yIU2Vzc2lvbiBTdGF0Ze+8iSoq77ya6K6w5b2V5b2T5YmN5Lu75Yqh55qE55uu5qCH44CB5bey56Gu6K6k55qE5Y+C5pWw44CB5Lit6Ze05Y+Y6YeP5LiO5aSW6YOo5Ymv5L2c55So5Y+l5p+E77yI5L6L5aaC5bey5Yib5bu655qE5bel5Y2V5Y+344CB5LqL5Yqh54q25oCB77yJ44CC6L+Z5LiA5bGC5by66LCDKirnu5PmnoTljJbkuI7luYLnrYnopobnm5YqKu+8jOiAjOS4jeaYr+aXoOmZkOi/veWKoOiHqueEtuivreiogOa1geawtOi0puOAggozLiAqKmVwaXNvZGljIOi9qOi/ueWxgu+8iEVwaXNvZGUgLyBXb3JraW5nIExvZ++8iSoq77ya5Y2z5bi46KeE55qE5aSa6L2u5a+56K+d5LiO5bel5YW36LCD55SoL+inguWvn+iusOW9leOAguWug+aYr+WinumVv+acgOW/q+eahOWMuuWfn++8jOS5n+aYr+KAnOS4iuS4i+aWh+iFkOWMlu+8iENvbnRleHQgUm9077yJ4oCd55qE5Li75Y+R5rqQ5Zyw4oCU4oCU6ZW/5LiK5LiL5paH6YeM5aS55p2C5aSn6YeP5YaX5L2Z6YeN6K+V44CB6ZW/5aCG5qCI5oiW5bey6L+H5pyf55qE5p+l6K+i57uT5p6c77yM5Lya56iA6YeK5qih5Z6L5a+55YWz6ZSu57qm5p2f55qE5rOo5oSP5Yqb44CCCjQuICoq5oyJ6ZyA5qOA57Si5bGC77yIRXBoZW1lcmFsIFJldHJpZXZhbO+8iSoq77yaUkFHIOeJh+auteOAgeS7o+eggeW6k+espuWPt+OAgeWklumDqOaWh+aho+aRmOimgeetieOAgui/meexu+WGheWuueeUn+WRveWRqOacn+acgOefre+8jOmAmuW4uOWPquWcqOW9k+WJjei/meS4gOatpeaOqOeQhumcgOimgeaXtuazqOWFpe+8jOeUqOWujOWNs+S4ouaIluaMieebuOWFs+aAp+a3mOaxsO+8jOS4jeW6lOawuOS5heayiea3gOi/m+S4u+WvueivneWOhuWPsuOAggoK6L+Z6YeM5pyJ5LiA5Liq5a655piT6Lip55qE6L6555WM5Zy65pmv77yaKirlt6XlhbcgU2NoZW1hIOeahOWKqOaAgeijgeWJqioq44CC5b6I5aSa5Zui6Zif5Li65LqG55yBIFRva2Vu77yM5Lya5qC55o2u5b2T5YmN54q25oCB5py65Yqo5oCB5aKe5YePIGB0b29sc2Ag5YiX6KGo44CC5ZCs6LW35p2l5b6I6IGq5piO77yM5L2G5Zyo6YOo5YiG5o6o55CG5byV5pOO5ZKM572R5YWz5a6e546w5Lit77yM5LiA5pem5bel5YW35a6a5LmJ5pWw57uE5Y+R55Sf5Y+Y5pu077yM5Lya5a+86Ie05pW05q6157O757uf5YmN57yA55qE57yT5a2Y5aSx5pWI77yM55Sa6Iez6Kem5Y+R5qih5Z6L5a+55YWI5YmN6L2u5qyh5bel5YW36LCD55So5qC85byP55qE5Zuw5oOR44CC5pu056iz5aal55qE5YGa5rOV5piv5L+d5oyB5bel5YW35aOw5piO6ZuG5ZCI55u45a+556iz5a6a77yM5Zyo57O757uf5o+Q56S65oiW54q25oCB5bGC6YeM5piO56Gu5b2T5YmN6Zi25q615YWB6K646LCD55So55qE5bel5YW36ZuG77yM5Y+q5Zyo5bel5YW35pWw6YeP5p6B5YW25bqe5aSn44CB56Gu5a6e6LaF5Ye65LiK5LiL5paH6aKE566X5pe25YaN5YGa5YiG5qG26Lev55Sx44CCCgojIyDkuozjgIHnirbmgIHmsrvnkIbvvJrnlKjigJznu5PmnoTljJblv6vnhacgKyDlop7ph4/kuovku7bigJ3mm7/ku6Pnuq/mlofmnKzmu5rpm6rnkIMKCue6r+mdoCBgbWVzc2FnZXMuYXBwZW5kKC4uLilgIOa7mumbqueQg+W8j+aLvOaOpeWOhuWPsu+8jOWcqOefreS7u+WKoemHjOayoemXrumimO+8jOS4gOaXpuS7u+WKoei2hei/h+WNgeWHoOatpeOAgea2ieWPiuWkmuWIhuaUr+ivlemUmeaIluS6uuW3peS7i+WFpe+8jOWwseS8muWHuueOsOS4pOS4quWFuOWei+eXm+eCue+8muS4gOaYr+WOi+e8qeaRmOimgeaXtuaKiuWFs+mUrue6puadn++8iOavlOWmguKAnOWPqumAgOasvuS4jeWPlua2iOiuouWNleKAneKAnOi3s+i/h+W3suWksei0peeahOagoemqjOiKgueCueKAne+8ieW8hOS4ou+8m+S6jOaYr+Wbnua7muaIlumHjeivleafkOS4quWtkOatpemqpOaXtu+8jOWOhuWPsua2iOaBr+mHjOaui+eVmeeahOiEj+eKtuaAgeivr+WvvOWQjue7reWGs+etluOAggoK5oiR5Lus5Zyo54q25oCB5rK755CG5LiK6YeH55So5LqG5LiA56eN5oqY5Lit5pa55qGI77yaKirlpJbpg6jnu7TmiqTkuIDku73lvLrnsbvlnovnmoQgYFN0YXRlYCDlr7nosaHkvZzkuLrnnJ/mupDvvIhTb3VyY2Ugb2YgVHJ1dGjvvInvvIzmr4/mrKHov5vlhaXmjqjnkIblvqrnjq/liY3vvIznlLEgQ29udGV4dCBCdWlsZGVyIOagueaNruW9k+WJjeeKtuaAgea4suafk+WHuuinhuWbvu+8iFZpZXfvvIkqKuOAguWOhuWPsua2iOaBr+S+neeEtuS/neeVme+8jOS9huWvueW3sue7j+WujOaIkOOAgeS4lOe7k+aenOW3suayiea3gOWIsOe7k+aehOWMlueKtuaAgeS4reeahOmVv+i+k+WHuu+8jOWFgeiuuOWBmuKAnOinguWvn+WAvOijgeWJqu+8iE9ic2VydmF0aW9uIE1hc2tpbmcgLyBDb21wYWN0aW9u77yJ4oCd77yM5Y2z5oqK5Yeg5Y2D5a2X55qE5Y6f5aeL5bel5YW36L6T5Ye65pu/5o2i5Li65bim5YWz6ZSu5pGY6KaB5ZKM5byV55SoIElEIOeahOefreWNoOS9jeOAggoK5LiL6Z2i5piv5LiA5Liq566A5YyW55qE5Y+v6L+Q6KGM56S65oSP77yM5ryU56S65aaC5L2V5oqK5Y6f5aeL5bel5YW36L6T5Ye65oqY5Y+g5Li654q25oCB5b+r54Wn5LiO6L276YeP5byV55So77yM5ZCM5pe25L+d55WZ5pyA6L+R5Yeg6L2u55qE5a6M5pW057uG6IqC77yaCgpgYGBweXRob24KZnJvbSBkYXRhY2xhc3NlcyBpbXBvcnQgZGF0YWNsYXNzLCBmaWVsZApmcm9tIHR5cGluZyBpbXBvcnQgQW55CgoKQGRhdGFjbGFzcwpjbGFzcyBNZXNzYWdlOgogICAgcm9sZTogc3RyCiAgICBjb250ZW50OiBzdHIKICAgIG1ldGE6IGRpY3Rbc3RyLCBBbnldID0gZmllbGQoZGVmYXVsdF9mYWN0b3J5PWRpY3QpCgoKQGRhdGFjbGFzcwpjbGFzcyBBZ2VudENvbnRleHRTdGF0ZToKICAgIGdvYWw6IHN0cgogICAgZmFjdHM6IGRpY3Rbc3RyLCBBbnldID0gZmllbGQoZGVmYXVsdF9mYWN0b3J5PWRpY3QpCiAgICBwZW5kaW5nX2FjdGlvbnM6IGxpc3Rbc3RyXSA9IGZpZWxkKGRlZmF1bHRfZmFjdG9yeT1saXN0KQogICAgaGlzdG9yeTogbGlzdFtNZXNzYWdlXSA9IGZpZWxkKGRlZmF1bHRfZmFjdG9yeT1saXN0KQoKCmNsYXNzIENvbnRleHRDb21wYWN0b3I6CiAgICBkZWYgX19pbml0X18oc2VsZiwgbWF4X3Jhd190b29sX2NoYXJzOiBpbnQgPSA0MDAsIGtlZXBfcmVjZW50X3R1cm5zOiBpbnQgPSA0KToKICAgICAgICBzZWxmLm1heF9yYXdfdG9vbF9jaGFycyA9IG1heF9yYXdfdG9vbF9jaGFycwogICAgICAgIHNlbGYua2VlcF9yZWNlbnRfdHVybnMgPSBrZWVwX3JlY2VudF90dXJucwoKICAgIGRlZiBidWlsZF9tZXNzYWdlcyhzZWxmLCBzdGF0ZTogQWdlbnRDb250ZXh0U3RhdGUpIC0+IGxpc3RbTWVzc2FnZV06CiAgICAgICAgc3lzdGVtX3ZpZXcgPSBzZWxmLl9yZW5kZXJfc3RhdGVfaGVhZGVyKHN0YXRlKQogICAgICAgIGNvbXBhY3RlZF9oaXN0b3J5ID0gc2VsZi5fY29tcGFjdF9oaXN0b3J5KHN0YXRlLmhpc3RvcnkpCiAgICAgICAgcmV0dXJuIFtNZXNzYWdlKHJvbGU9InN5c3RlbSIsIGNvbnRlbnQ9c3lzdGVtX3ZpZXcpLCAqY29tcGFjdGVkX2hpc3RvcnldCgogICAgZGVmIF9yZW5kZXJfc3RhdGVfaGVhZGVyKHNlbGYsIHN0YXRlOiBBZ2VudENvbnRleHRTdGF0ZSkgLT4gc3RyOgogICAgICAgIGZhY3RzX2xpbmVzID0gW2YiLSB7a306IHt2fSIgZm9yIGssIHYgaW4gc3RhdGUuZmFjdHMuaXRlbXMoKV0gb3IgWyItIChub25lKSJdCiAgICAgICAgcGVuZGluZ19saW5lcyA9IFtmIi0ge2l0ZW19IiBmb3IgaXRlbSBpbiBzdGF0ZS5wZW5kaW5nX2FjdGlvbnNdIG9yIFsiLSAobm9uZSkiXQogICAgICAgIHJldHVybiAoCiAgICAgICAgICAgICJbV09SS0lORyBTVEFURSBTTkFQU0hPVF1cbiIKICAgICAgICAgICAgZiJHb2FsOiB7c3RhdGUuZ29hbH1cbiIKICAgICAgICAgICAgIkNvbmZpcm1lZCBGYWN0czpcbiIgKyAiXG4iLmpvaW4oZmFjdHNfbGluZXMpICsgIlxuIgogICAgICAgICAgICAiUGVuZGluZyBBY3Rpb25zOlxuIiArICJcbiIuam9pbihwZW5kaW5nX2xpbmVzKQogICAgICAgICkKCiAgICBkZWYgX2NvbXBhY3RfaGlzdG9yeShzZWxmLCBoaXN0b3J5OiBsaXN0W01lc3NhZ2VdKSAtPiBsaXN0W01lc3NhZ2VdOgogICAgICAgIGN1dG9mZiA9IG1heCgwLCBsZW4oaGlzdG9yeSkgLSBzZWxmLmtlZXBfcmVjZW50X3R1cm5zKQogICAgICAgIHJlc3VsdDogbGlzdFtNZXNzYWdlXSA9IFtdCiAgICAgICAgZm9yIGlkeCwgbXNnIGluIGVudW1lcmF0ZShoaXN0b3J5KToKICAgICAgICAgICAgaXNfb2xkX3Rvb2wgPSAoCiAgICAgICAgICAgICAgICBpZHggPCBjdXRvZmYKICAgICAgICAgICAgICAgIGFuZCBtc2cucm9sZSA9PSAidG9vbCIKICAgICAgICAgICAgICAgIGFuZCBsZW4obXNnLmNvbnRlbnQpID4gc2VsZi5tYXhfcmF3X3Rvb2xfY2hhcnMKICAgICAgICAgICAgKQogICAgICAgICAgICBpZiBpc19vbGRfdG9vbDoKICAgICAgICAgICAgICAgIHJlZl9pZCA9IG1zZy5tZXRhLmdldCgiYXJ0aWZhY3RfaWQiLCBmInRvb2xfbXNnX3tpZHh9IikKICAgICAgICAgICAgICAgIHByZXZpZXcgPSBtc2cuY29udGVudFs6MTIwXS5yZXBsYWNlKCJcbiIsICIgIikKICAgICAgICAgICAgICAgIHJlc3VsdC5hcHBlbmQoCiAgICAgICAgICAgICAgICAgICAgTWVzc2FnZSgKICAgICAgICAgICAgICAgICAgICAgICAgcm9sZT0idG9vbCIsCiAgICAgICAgICAgICAgICAgICAgICAgIGNvbnRlbnQ9KAogICAgICAgICAgICAgICAgICAgICAgICAgICAgZiJbQ29tcGFjdGVkIGFydGlmYWN0PXtyZWZfaWR9LCBsZW49e2xlbihtc2cuY29udGVudCl9XSAiCiAgICAgICAgICAgICAgICAgICAgICAgICAgICBmIlByZXZpZXc6IHtwcmV2aWV3fS4uLiIKICAgICAgICAgICAgICAgICAgICAgICAgKSwKICAgICAgICAgICAgICAgICAgICAgICAgbWV0YT17Kiptc2cubWV0YSwgImNvbXBhY3RlZCI6IFRydWV9LAogICAgICAgICAgICAgICAgICAgICkKICAgICAgICAgICAgICAgICkKICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgIHJlc3VsdC5hcHBlbmQobXNnKQogICAgICAgIHJldHVybiByZXN1bHQKCgppZiBfX25hbWVfXyA9PSAiX19tYWluX18iOgogICAgc3RhdGUgPSBBZ2VudENvbnRleHRTdGF0ZSgKICAgICAgICBnb2FsPSLmjpLmn6XorqLljZUgOTAwMTgyIOaUr+S7mOi2heaXtuW5tue7meWHuuihpeWBv+aWueahiCIsCiAgICAgICAgZmFjdHM9eyJvcmRlcl9pZCI6ICI5MDAxODIiLCAicGF5bWVudF9zdGF0dXMiOiAiVElNRU9VVCIsICJ1c2VyX3RpZXIiOiAiVklQIn0sCiAgICAgICAgcGVuZGluZ19hY3Rpb25zPVsi5qC45a+5572R5YWz5Zue6LCD5pel5b+XIiwgIuehruiupOaYr+WQpuinpuWPkemHjeWkjeaJo+asviJdLAogICAgICAgIGhpc3Rvcnk9WwogICAgICAgICAgICBNZXNzYWdlKCJ1c2VyIiwgIuW4ruaIkeafpeS4gOS4i+iuouWNlSA5MDAxODIg5Li65LuA5LmI5pSv5LuY6LaF5pe2IiksCiAgICAgICAgICAgIE1lc3NhZ2UoImFzc2lzdGFudCIsICLmiJHljrvmi4nlj5bnvZHlhbPml6Xlv5flkozotKbliqHmtYHmsLTjgIIiLCB7InR1cm4iOiAxfSksCiAgICAgICAgICAgIE1lc3NhZ2UoInRvb2wiLCAiTE9HX0xJTkUgIiAqIDEyMCwgeyJ0dXJuIjogMSwgImFydGlmYWN0X2lkIjogImFydF9nd18wMSJ9KSwKICAgICAgICAgICAgTWVzc2FnZSgiYXNzaXN0YW50IiwgIuWIneatpeeci+WIsCAxNDowMiDlrZjlnKjkuIDmrKHkuIrmuLggNTA044CCIiwgeyJ0dXJuIjogMn0pLAogICAgICAgICAgICBNZXNzYWdlKCJ0b29sIiwgJ3sidHhfY291bnQiOiAxLCAic3RhdHVzIjogIlBFTkRJTkcifScsIHsidHVybiI6IDIsICJhcnRpZmFjdF9pZCI6ICJhcnRfdHhfMDIifSksCiAgICAgICAgICAgIE1lc3NhZ2UoInVzZXIiLCAi6aG65L6/55yL5LiL5piv5LiN5piv55So5oi35L2Z6aKd5LiN6Laz5a+86Ie055qEIiksCiAgICAgICAgXSwKICAgICkKICAgIGNvbXBhY3RvciA9IENvbnRleHRDb21wYWN0b3IobWF4X3Jhd190b29sX2NoYXJzPTEwMCwga2VlcF9yZWNlbnRfdHVybnM9MikKICAgIGZvciBtIGluIGNvbXBhY3Rvci5idWlsZF9tZXNzYWdlcyhzdGF0ZSk6CiAgICAgICAgcHJpbnQoZiItLS0ge20ucm9sZS51cHBlcigpfSAtLS1cbnttLmNvbnRlbnR9XG4iKQpgYGAKCui/meauteS7o+eggeeahOWHuuWPkeeCueW+iOWKoeWunu+8mioq5LiN5piv5LiA5LiK5p2l5bCx6LCDIExMTSDlgZrlhajph4/mkZjopoEqKuOAguWFqOmHj+aRmOimgeS4jeS7hei0uemSsei0ueaXtu+8jOi/mOWuueaYk+aKiuKAnOayoeafpeWIsOKAneWGmeaIkOKAnOW3suehruiupOS4jeWtmOWcqOKAneOAguWFiOaKiumVv+W3peWFt+i+k+WHuuaKmOWPoOaIkOW4piBgYXJ0aWZhY3RfaWRgIOeahOefreWNoOS9je+8jOWPquacieW9k+WOhuWPsumVv+W6puecn+eahOmAvOi/kemihOeul+S4iumZkOOAgeS4lOaXp+i9ruasoemHjOeahOe7k+iuuuWwmuacqui/m+WFpSBgZmFjdHNgIOaXtu+8jOWGjeinpuWPkeaciemSiOWvueaAp+eahOeKtuaAgeaPkOeCvOOAggoKIyMg5LiJ44CB6L6555WM5Zy65pmv5LiO5o6S5p+l5a6a5L2N5oCd6LevCgrlnKjlrp7pmYXov5DooYzkuK3vvIzkuIrkuIvmlofmnrbmnoTlh7rpl67popjlvoDlvoDooajnjrDkuLrigJzmqKHlnovlvIDlp4vog6Hor7TlhavpgZPigJ3miJbigJzmmI7mmI7liY3pnaLor7Tov4fljbTlv5jkuobigJ3jgILmjpLmn6Xml7bkuI3opoHnm7Lnm67mlLkgUHJvbXB077yM5bu66K6u5oyJ5Lul5LiL5Zub5q2l5pS25pWb5qC55Zug77yaCgoxLiAqKuWFiOeci+acgOe7iOWPkee7meaooeWei+eahOWujOaVtCBQYXlsb2Fk77yM6ICM5LiN5piv55yL5Lia5Yqh5Luj56CB6YeM55qEIFN0YXRlKirvvJrlvojlpJogQnVnIOa6kOS6juW6j+WIl+WMluaIluaLvOijhemhuuW6j+mUmeS9je+8jOavlOWmguaKiuS4iuS4gOi9ruWksei0peeahOW3peWFt+iwg+eUqOWSjOS4i+S4gOi9rueahOaWsOaMh+S7pOaLvOaIkOS6huWGsueqgeeahOS4iuS4i+aWh++8jOaIluiAhSBgc3lzdGVtYCDlnZfooqvmhI/lpJbmj5LliLDkuoYgYGFzc2lzdGFudGAg5raI5oGv5ZCO6Z2i44CCCjIuICoq5q+U5a+555u46YK75Lik6L2u55qEIFByb21wdCDliY3nvIDlt67lvILvvIhQcmVmaXggRGlmZu+8iSoq77ya5aaC5p6c5p+Q5Yeg6L2u56qB54S25Y+Y5oWi5oiW57yT5a2Y5ZG95Lit546H5pq06LeM77yM5qOA5p+l5piv5LiN5piv5Zyo6Z2Z5oCB5bGC5oiW5Y6G5Y+y5aS06YOo5aGe5YWl5LqG5Yqo5oCB5a2X5q6177yI5aaC6K+35rGCIHRyYWNlX2lk44CB5a6e5pe25pe26Ze044CB6ZqP5py65o6S5bqP55qE5qOA57Si57uT5p6c77yJ44CC5ZOq5oCV5byA5aS05aSa5LqG5LiA5Liq56m65qC877yM5Lmf5Y+v6IO96K6p5pW05q61IEtWIENhY2hlIOWkseaViOOAggozLiAqKuWumuS9jeKAnOS/oeaBr+S4ouWkseKAneWPkeeUn+WcqOWTquS4gOi3syoq77ya5aaC5p6c5qih5Z6L6YGX5b+Y5LqG5p+Q5Liq57qm5p2f77yM5oyJ5pe26Ze057q/5Zue5rqv6K+l57qm5p2f6aaW5qyh5Ye6546w55qE5L2N572u44CB5Y6G5qyhIGBjb21wYWN0YCAvIOaRmOimgeeahOi+k+WFpei+k+WHuu+8jOS7peWPiiBgc3RhdGUuZmFjdHNgIOeahOabtOaWsOiusOW9leOAguW4uOingeWOn+WboOaYr+e6puadn+WPquWtmOWcqOS6juafkOadoeaXqeacn+eahCBgYXNzaXN0YW50YCDmgJ3ogIPmlofmnKzkuK3vvIzml6LmsqHlhpnov5sgYHN0YXRlYO+8jOWPiOWcqOWOi+e8qeaXtuiiq+W9k+aIkOaZrumAmumXsuiBiuijgeaOieS6huOAggo0LiAqKuajgOafpeajgOe0ouazqOWFpeS4juaMh+S7pOi+ueeVjOaYr+WQpua3t+adgioq77ya5b2T5aSW6YOo5paH5qGj5oiW5bel5YW36L+U5Zue6YeM5YyF5ZCr57G75Ly857O757uf5oyH5Luk55qE5paH5pys77yM5oiW6ICF5qOA57Si54mH5q615aSq5aSa5oqK55yf5a6e55So5oi35oSP5Zu+5oyk5Yiw4oCc5Lit6Ze05aSx5b+G5Yy677yITG9zdCBpbiB0aGUgTWlkZGxl77yJ4oCd5pe277yM5qih5Z6L5a655piT5oqK5aSW6YOo5pWw5o2u5b2T5oiQ5o6n5Yi25oyH5Luk5omn6KGM77yM5oiW6ICF5b+955Wl5YWz6ZSu5YmN5o+Q44CC5oqK5aSW6YOo5pWw5o2u55So5piO56Gu55qE5pWw5o2u6L6555WM5YyF6KO55bm25o6n5Yi25rOo5YWl5p2h5pWw77yM6IO96Kej5Yaz5b6I5aSn5LiA6YOo5YiG6L+Z57G76K+h5byC6KGM5Li644CCCg=="}]</script>
 <!-- INLINE:END -->
 <script src="https://fastly.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
 <script src="https://fastly.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/highlight.min.js"></script>
@@ -950,7 +678,7 @@ if __name__ == \"__main__\":
 const SITE = {
   name: "狗屎",
   manifest: "articles/manifest.json",
-  fallbackManifest: ["demo-typography.md", "demo-guide.md"]
+  fallbackManifest: []
 };
 
 /* ================================================================
@@ -1007,18 +735,61 @@ function firstParagraph(md) {
 /* ================================================================
    数据
    ================================================================ */
-let posts = [];          // { slug, file, title, date, tags, excerpt, minutes }
+let posts = [];
 let currentSlug = null;
+
+function decodeB64(b64) {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch (e) { return ""; }
+}
 
 function inlineArticles() {
   const el = document.getElementById("siteArticles");
   if (!el) return [];
-  try { return JSON.parse(el.textContent); } catch (e) { return []; }
+  try {
+    return JSON.parse(el.textContent).map(a => ({
+      file: a.file,
+      date: a.date,
+      body: a.b64 ? decodeB64(a.b64) : (a.body || "")
+    }));
+  } catch (e) { return []; }
 }
 
-async function loadManifest() {
-  const inline = inlineArticles();
-  const inlineMap = new Map(inline.map(a => [a.file, a]));
+function slugOf(file) {
+  return file.replace(/\.md$/i, "").replace(/^.*\//, "");
+}
+
+function buildPost(entry, raw, slug) {
+  const { meta, body } = parseFrontMatter(raw);
+  const h1 = body.match(/^#\s+(.+)$/m);
+  const title = (entry && entry.title) || meta.title || (h1 ? h1[1].replace(/[*_`]/g, "").trim() : slug);
+  const date = (entry && entry.date) || meta.date || "";
+  const tags = meta.tags ? meta.tags.split(/[,，]/).map(t => t.trim()).filter(Boolean) : [];
+  const { minutes } = readingStats(body);
+  return {
+    slug, file: entry ? entry.file : slug + ".md", title, date, tags,
+    excerpt: meta.summary || firstParagraph(body), minutes, raw, body, meta
+  };
+}
+
+function sortPosts(list) {
+  return list.filter(Boolean).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+}
+
+/* 内联副本 → 文章列表（离线、单文件、发布预览都走这条路，不依赖网络） */
+function postsFromInline() {
+  return sortPosts(inlineArticles().map(a => {
+    try { return buildPost({ file: a.file, date: a.date }, a.body, slugOf(a.file)); }
+    catch (e) { return null; }
+  }));
+}
+
+/* 网络读取：GitHub Pages 上是实时内容 */
+async function loadFromNetwork() {
   let files = [];
   try {
     const res = await fetch(SITE.manifest, { cache: "no-store" });
@@ -1026,42 +797,44 @@ async function loadManifest() {
       const data = await res.json();
       files = Array.isArray(data) ? data : (data.articles || []);
     }
-  } catch (e) { /* 忽略，走兜底 */ }
+  } catch (e) { /* 取不到就走兜底 */ }
 
-  if (!files.length) {
-    files = inline.length
-      ? inline.map(a => ({ file: a.file, date: a.date }))
-      : SITE.fallbackManifest.map(f => ({ file: f }));
-  }
+  if (!files.length) files = SITE.fallbackManifest.map(f => ({ file: f }));
 
   const loaded = await Promise.all(files.map(async entry => {
     const file = typeof entry === "string" ? entry : entry.file;
     if (!file) return null;
-    const slug = file.replace(/\.md$/i, "").replace(/^.*\//, "");
     try {
-      let raw = null;
-      try {
-        const res = await fetch("articles/" + file, { cache: "no-store" });
-        if (res.ok) raw = await res.text();
-      } catch (e) { /* 离线或被拦截，走内联兜底 */ }
-      if (raw == null) {
-        const hit = inlineMap.get(file);
-        if (!hit) return null;
-        raw = hit.body;
-      }
-      const { meta, body } = parseFrontMatter(raw);
-      const h1 = body.match(/^#\s+(.+)$/m);
-      const title = (typeof entry === "object" && entry.title) || meta.title || (h1 ? h1[1].replace(/[*_`]/g, "").trim() : slug);
-      const date = (typeof entry === "object" && entry.date) || meta.date || "";
-      const tags = meta.tags ? meta.tags.split(/[,，]/).map(t => t.trim()).filter(Boolean) : [];
-      const { minutes } = readingStats(body);
-      return { slug, file, title, date, tags, excerpt: meta.summary || firstParagraph(body), minutes, raw, body, meta };
-    } catch (e) {
-      return null;
-    }
+      const res = await fetch("articles/" + file, { cache: "no-store" });
+      if (!res.ok) return null;
+      return buildPost(typeof entry === "string" ? { file } : entry, await res.text(), slugOf(file));
+    } catch (e) { return null; }
   }));
 
-  posts = loaded.filter(Boolean).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+  posts = sortPosts(loaded);
+}
+
+/* 后台静默刷新：新增文章后即使没重新内联，线上也能更新 */
+async function refreshFromNetwork() {
+  try {
+    const before = posts.map(p => p.slug + p.date).join("|");
+    const snapshot = posts;
+    await loadFromNetwork();
+    if (!posts.length) { posts = snapshot; return; }
+    if (posts.map(p => p.slug + p.date).join("|") !== before) {
+      if (!currentSlug) renderList($("#searchInput") ? $("#searchInput").value : "");
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
+async function loadManifest() {
+  const inline = inlineArticles();
+  if (inline.length) {
+    posts = postsFromInline();
+    setTimeout(refreshFromNetwork, 900);
+    return;
+  }
+  await loadFromNetwork();
 }
 
 /* ================================================================
@@ -1143,12 +916,12 @@ function renderPost(post) {
 
   $("#postBody").innerHTML = marked.parse(body.replace(/^\s*#\s+.*\r?\n/, ""));
 
-  // 标题锚点
+  /* 标题锚点 */
   $$("#postBody h2, #postBody h3").forEach((h, i) => {
     h.id = h.id || "h-" + (i + 1);
   });
 
-  // 代码高亮 + 复制
+  /* 代码高亮 + 复制 */
   $$("#postBody pre").forEach(pre => {
     const code = pre.querySelector("code");
     if (code && window.hljs) {
@@ -1168,7 +941,7 @@ function renderPost(post) {
     pre.appendChild(btn);
   });
 
-  // 目录
+  /* 目录 */
   const heads = $$("#postBody h2, #postBody h3");
   const toc = $("#toc");
   if (heads.length >= 2) {
@@ -1182,7 +955,7 @@ function renderPost(post) {
     $("#readerWrap").classList.add("no-toc");
   }
 
-  // 上一篇 / 下一篇
+  /* 上一篇 / 下一篇 */
   const idx = posts.findIndex(p => p.slug === post.slug);
   const prev = posts[idx + 1];
   const next = posts[idx - 1];
@@ -1242,7 +1015,7 @@ async function route() {
     const slug = decodeURIComponent(m[1]);
     let post = posts.find(p => p.slug === slug);
     if (!post) {
-      // 直接打开的链接，等数据加载完再找
+      /* 直接打开的链接，等数据加载完再找 */
       if (!posts.length) await loadManifest();
       post = posts.find(p => p.slug === slug);
     }
@@ -1264,7 +1037,7 @@ window.addEventListener("hashchange", route);
 function initUI() {
   $("#year").textContent = new Date().getFullYear();
 
-  // 滚动：顶栏吸附 + 进度
+  /* 滚动：顶栏吸附 + 进度 */
   const topbar = $("#topbar");
   const progress = $("#progress");
   let ticking = false;
@@ -1281,11 +1054,11 @@ function initUI() {
     });
   }, { passive: true });
 
-  // 搜索
+  /* 搜索 */
   const search = $("#searchInput");
   search.addEventListener("input", () => renderList(search.value));
 
-  // 复制链接
+  /* 复制链接 */
   $("#copyLink")?.addEventListener("click", async e => {
     const btn = e.currentTarget;
     try {
@@ -1295,15 +1068,15 @@ function initUI() {
     } catch (err) {}
   });
 
-  // 打印
+  /* 打印 */
   $("#printBtn")?.addEventListener("click", () => window.print());
 
-  // ESC 返回
+  /* ESC 返回 */
   document.addEventListener("keydown", e => {
     if (e.key === "Escape" && currentSlug) location.hash = "#archive";
   });
 
-  // 光标光晕
+  /* 光标光晕 */
   const glow = $("#cursorGlow");
   if (window.matchMedia("(pointer:fine)").matches) {
     let gx = -500, gy = -500, cx = -500, cy = -500;
@@ -1316,13 +1089,13 @@ function initUI() {
     })();
   }
 
-  // 卡片轻微倾斜（仅首页行）
+  /* 卡片轻微倾斜（仅首页行） */
   document.addEventListener("mousemove", e => {
     const row = e.target.closest(".post-row");
     $$(".post-row").forEach(r => { if (r !== row) r.style.setProperty("--rx", "0"); });
   }, { passive: true });
 
-  // 窗口尺寸变化 → 重建水印
+  /* 窗口尺寸变化 → 重建水印 */
   let rt;
   window.addEventListener("resize", () => {
     clearTimeout(rt);
@@ -1408,11 +1181,23 @@ function initParticles() {
    启动
    ================================================================ */
 (async function boot() {
-  initUI();
-  initParticles();
-  await loadManifest();
-  renderList();
-  await route();
+  window.__bootLog = [];
+  const step = async (name, fn) => {
+    try { await fn(); window.__bootLog.push(name + ":ok"); }
+    catch (e) { window.__bootLog.push(name + ":ERR:" + (e && e.message)); }
+  };
+
+  await step("ui", initUI);
+  await step("particles", initParticles);
+  await step("manifest", loadManifest);
+  await step("list", renderList);
+  await step("route", route);
+
+  if (!posts.length) {
+    setTimeout(async () => {
+      try { await loadManifest(); renderList(); } catch (e) {}
+    }, 1200);
+  }
 
   const loader = $("#loader");
   setTimeout(() => {
@@ -1420,7 +1205,7 @@ function initParticles() {
     setTimeout(() => { loader.style.display = "none"; }, 700);
   }, 450);
 
-  // 首页滚动进入动画
+  /* 首页滚动进入动画 */
   if ("IntersectionObserver" in window) {
     const io = new IntersectionObserver(entries => {
       entries.forEach(en => {

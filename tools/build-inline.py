@@ -6,6 +6,7 @@ GitHub Pages 上页面会直接 fetch articles/*.md，内联数据只是兜底�
 
 用法：python3 tools/build-inline.py
 """
+import base64
 import json
 import re
 import sys
@@ -38,10 +39,11 @@ def main() -> int:
         if not path.exists():
             print(f"跳过不存在的文件：{file}", file=sys.stderr)
             continue
+        body = path.read_text(encoding="utf-8").encode("utf-8")
         items.append({
             "file": file,
             "date": entry.get("date", "") if isinstance(entry, dict) else "",
-            "body": path.read_text(encoding="utf-8"),
+            "b64": base64.b64encode(body).decode("ascii"),
         })
 
     payload = json.dumps(items, ensure_ascii=False)
