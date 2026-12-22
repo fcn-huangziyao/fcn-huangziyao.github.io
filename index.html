@@ -340,6 +340,13 @@ main{position:relative;z-index:2}
 .icon-btn:hover{border-color:var(--lime);color:var(--lime);background:rgba(217,255,75,.05)}
 .icon-btn svg{width:14px;height:14px}
 
+/* 主题切换按钮 */
+.theme-toggle{padding:8px 11px;gap:0}
+.theme-toggle svg{width:16px;height:16px}
+html[data-theme="light"] .theme-toggle .ic-sun{display:none}
+html:not([data-theme="light"]) .theme-toggle .ic-moon{display:none}
+body{transition:background-color .45s var(--ease),color .45s var(--ease)}
+
 .reader-wrap{
   position:relative;
   max-width:1280px;margin:0 auto;
@@ -545,6 +552,70 @@ footer a:hover{color:var(--lime);border-bottom-color:var(--lime)}
   html{scroll-behavior:auto}
 }
 
+/* ============ 亮色主题 ============ */
+html[data-theme="light"]{
+  --bg:#f7f5ef;
+  --bg-soft:#fffdf8;
+  --ink:#111019;
+  --ink-dim:#38364a;
+  --muted:#6f6b7c;
+  --line:rgba(0,0,0,.09);
+  --line-strong:rgba(0,0,0,.2);
+  --lime:#5f7d0a;
+  --violet:#5b3ee0;
+  --pink:#c2296f;
+}
+html[data-theme="light"] #fx{opacity:.45}
+html[data-theme="light"] .aurora{opacity:.45;filter:blur(34px)}
+html[data-theme="light"] .grid-bg{
+  background-image:
+    linear-gradient(to right,rgba(0,0,0,.05) 1px,transparent 1px),
+    linear-gradient(to bottom,rgba(0,0,0,.05) 1px,transparent 1px);
+}
+html[data-theme="light"] .cursor-glow{
+  background:radial-gradient(circle,rgba(91,62,224,.08),transparent 62%);
+  mix-blend-mode:normal;
+}
+html[data-theme="light"] .loader-name{
+  background:linear-gradient(100deg,#111019,var(--lime),var(--violet));
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+html[data-theme="light"] .loader-bar{background:rgba(0,0,0,.12)}
+html[data-theme="light"] .topbar.stuck{background:rgba(255,253,248,.78)}
+html[data-theme="light"] .nav a:hover{background:rgba(0,0,0,.045)}
+html[data-theme="light"] .brand-mark{box-shadow:0 0 0 1px rgba(0,0,0,.09),0 8px 26px rgba(95,125,10,.16)}
+html[data-theme="light"] .hero-name{
+  background:linear-gradient(102deg,#111019 6%,var(--lime) 34%,var(--violet) 64%,var(--pink) 92%);
+  background-size:220% 100%;
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+  filter:drop-shadow(0 16px 46px rgba(91,62,224,.13));
+}
+html[data-theme="light"] .btn{background:rgba(0,0,0,.02)}
+html[data-theme="light"] .btn::before{background:linear-gradient(100deg,var(--lime),#d8ee96)}
+html[data-theme="light"] .reader-bar{background:rgba(255,253,248,.85)}
+html[data-theme="light"] .watermark b{color:rgba(0,0,0,.075);text-shadow:none}
+html[data-theme="light"] .post-body code{background:rgba(0,0,0,.055)}
+html[data-theme="light"] .post-body pre{background:#f1efe7;border-color:rgba(0,0,0,.1)}
+html[data-theme="light"] .post-body pre code{color:#33313f}
+html[data-theme="light"] .post-body pre .copy-code{background:rgba(255,255,255,.92);border-color:rgba(0,0,0,.12)}
+html[data-theme="light"] .post-body th{background:rgba(0,0,0,.03)}
+html[data-theme="light"] .toc a.lvl-3{color:#7b7789}
+html[data-theme="light"] .hljs-keyword,
+html[data-theme="light"] .hljs-selector-tag,
+html[data-theme="light"] .hljs-literal{color:#8a3ab9}
+html[data-theme="light"] .hljs-string,
+html[data-theme="light"] .hljs-attr{color:#3f7d0e}
+html[data-theme="light"] .hljs-number,
+html[data-theme="light"] .hljs-symbol{color:#b35b00}
+html[data-theme="light"] .hljs-comment{color:#8b8798}
+html[data-theme="light"] .hljs-title,
+html[data-theme="light"] .hljs-function .hljs-title{color:#2a5cd7}
+html[data-theme="light"] .hljs-built_in,
+html[data-theme="light"] .hljs-type{color:#a3700c}
+html[data-theme="light"] .hljs-variable,
+html[data-theme="light"] .hljs-params{color:#33313f}
+html[data-theme="light"] .hljs-tag{color:#b3273f}
+
 /* 打印：保留水印 */
 @media print{
   body{background:#fff;color:#111}
@@ -574,7 +645,11 @@ footer a:hover{color:var(--lime);border-bottom-color:var(--lime)}
   </a>
   <nav class="nav">
     <a href="#archive">文章</a>
-    <a class="gh" href="https://github.com/didahzy" target="_blank" rel="noopener">
+    <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="切换亮色/暗色" title="切换亮色/暗色">
+      <svg class="ic-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.2v1.7M8 13.1v1.7M1.2 8h1.7M13.1 8h1.7M3.2 3.2l1.2 1.2M11.6 11.6l1.2 1.2M12.8 3.2l-1.2 1.2M4.4 11.6l-1.2 1.2"/></svg>
+      <svg class="ic-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M13.4 9.9A5.7 5.7 0 0 1 6.1 2.6a5.7 5.7 0 1 0 7.3 7.3Z"/></svg>
+    </button>
+    <a class="gh" href="https://github.com/fcn-huangziyao" target="_blank" rel="noopener">
       <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
       GitHub
     </a>
@@ -592,7 +667,7 @@ footer a:hover{color:var(--lime);border-bottom-color:var(--lime)}
           开始阅读
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 13 13 3M6 3h7v7"/></svg>
         </a>
-        <a class="btn" href="https://github.com/didahzy" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn" href="https://github.com/fcn-huangziyao" target="_blank" rel="noopener">GitHub</a>
       </div>
 
       <div class="hero-badge" aria-hidden="true">
@@ -630,6 +705,10 @@ footer a:hover{color:var(--lime);border-bottom-color:var(--lime)}
         全部文章
       </a>
       <div class="reader-actions">
+        <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="切换亮色/暗色" title="切换亮色/暗色">
+          <svg class="ic-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.2v1.7M8 13.1v1.7M1.2 8h1.7M13.1 8h1.7M3.2 3.2l1.2 1.2M11.6 11.6l1.2 1.2M12.8 3.2l-1.2 1.2M4.4 11.6l-1.2 1.2"/></svg>
+          <svg class="ic-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M13.4 9.9A5.7 5.7 0 0 1 6.1 2.6a5.7 5.7 0 1 0 7.3 7.3Z"/></svg>
+        </button>
         <button class="icon-btn" id="copyLink" type="button">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M6.5 9.5 9.5 6.5M7 4.5 8.6 2.9a2.4 2.4 0 0 1 3.4 3.4L10.5 7.8M9 11.5 7.4 13.1a2.4 2.4 0 0 1-3.4-3.4L5.5 8.2"/></svg>
           <span class="label">复制链接</span>
@@ -662,7 +741,7 @@ footer a:hover{color:var(--lime);border-bottom-color:var(--lime)}
 <footer>
   <span class="fname">狗屎</span>
   <span>© <span id="year"></span> 狗屎 · 文章存档</span>
-  <span><a href="https://github.com/didahzy" target="_blank" rel="noopener">GitHub ↗</a></span>
+  <span><a href="https://github.com/fcn-huangziyao" target="_blank" rel="noopener">GitHub ↗</a></span>
 </footer>
 
 <!-- INLINE:START -->
@@ -1179,6 +1258,29 @@ function initParticles() {
 }
 
 /* ================================================================
+   主题切换（暗色 / 亮色）
+   ================================================================ */
+const THEME_KEY = "goushi-theme";
+function applyTheme(t) {
+  const root = document.documentElement;
+  if (t === "light") root.setAttribute("data-theme", "light");
+  else root.removeAttribute("data-theme");
+  try { localStorage.setItem(THEME_KEY, t); } catch (e) {}
+}
+function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
+  if (saved === "light") applyTheme("light");
+  else if (saved === "dark") applyTheme("dark");
+  document.querySelectorAll("[data-theme-toggle]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const isLight = document.documentElement.getAttribute("data-theme") === "light";
+      applyTheme(isLight ? "dark" : "light");
+    });
+  });
+}
+
+/* ================================================================
    启动
    ================================================================ */
 (async function boot() {
@@ -1188,6 +1290,7 @@ function initParticles() {
     catch (e) { window.__bootLog.push(name + ":ERR:" + (e && e.message)); }
   };
 
+  await step("theme", initTheme);
   await step("ui", initUI);
   await step("particles", initParticles);
   await step("manifest", loadManifest);
