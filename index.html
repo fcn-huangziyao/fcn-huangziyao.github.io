@@ -959,8 +959,8 @@ function renderPost(post) {
 
   /* 上一篇 / 下一篇 */
   const idx = posts.findIndex(p => p.slug === post.slug);
-  const prev = posts[idx + 1];
-  const next = posts[idx - 1];
+  const prev = idx > 0 ? posts[idx - 1] : null;
+  const next = idx >= 0 && idx < posts.length - 1 ? posts[idx + 1] : null;
   $("#postNav").innerHTML = `
     ${prev ? `<a href="#/post/${encodeURIComponent(prev.slug)}">← 上一篇</a>` : ""}
     ${next ? `<a href="#/post/${encodeURIComponent(next.slug)}">下一篇 →</a>` : ""}
